@@ -2847,8 +2847,11 @@ namespace WOTRMultiplayer.Services
             }
         }
 
-        public bool TickEnvironmentalDelay(string id, bool locallyFinished, double timePastMaximum)
-            => _multiplayerActorAccessor.Current?.TickEnvironmentalDelay(id, locallyFinished, timePastMaximum) ?? locallyFinished;
+        public (int Index, long Sequence)? SelectEnvironmentalTrack(string id, int count)
+            => _multiplayerActorAccessor.Current?.SelectEnvironmentalTrack(id, count);
+
+        public bool TickEnvironmentalDelay(string id, object run, bool locallyFinished, double timePastMaximum, bool starting)
+            => _multiplayerActorAccessor.Current?.TickEnvironmentalDelay(id, run, locallyFinished, timePastMaximum, starting) ?? locallyFinished;
 
         public void OnCutsceneSkip()
         {

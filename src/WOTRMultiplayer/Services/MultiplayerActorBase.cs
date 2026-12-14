@@ -58,12 +58,27 @@ namespace WOTRMultiplayer.Services
 
         private DateTime? _pauseCooldown;
 
-        private protected volatile EnvironmentalDelaySync EnvironmentalDelays;
+        private protected EnvironmentalDelaySync EnvironmentalDelays;
 
-        public bool TickEnvironmentalDelay(string id, bool locallyFinished, double timePastMaximum)
-            => Game?.Stage == NetworkLobbyStage.Playing
-                ? EnvironmentalDelays?.Tick(id, locallyFinished, timePastMaximum) ?? locallyFinished
-                : locallyFinished;
+        public (int Index, long Sequence)? SelectEnvironmentalTrack(string id, int count)
+        {
+            lock (ActionLock)
+            {
+                return Game?.Stage == NetworkLobbyStage.Playing
+                    ? EnvironmentalDelays?.SelectTrack(id, count, ValueGenerator)
+                    : null;
+            }
+        }
+
+        public bool TickEnvironmentalDelay(string id, object run, bool locallyFinished, double timePastMaximum, bool starting)
+        {
+            lock (ActionLock)
+            {
+                return Game?.Stage == NetworkLobbyStage.Playing && EnvironmentalDelays != null
+                    ? EnvironmentalDelays.Tick(id, locallyFinished, timePastMaximum, run, starting)
+                    : locallyFinished;
+            }
+        }
 
         public NetworkArea CurrentArea => Game.CurrentArea;
 
@@ -452,7 +467,7 @@ namespace WOTRMultiplayer.Services
         public virtual void OnAreaLoaded()
         {
             Logger.LogInformation("OnAreaLoaded. AreaName={AreaName}", Game.CurrentArea?.Name);
-            Game.ForcedPause.ReadyPlayers.Add(Game.LocalPlayerId);
+            Game.ForcedPause.AreaReadyPlayers.Add(Game.LocalPlayerId);
 
             if (Game.CurrentArea.IsGlobalMap)
             {
@@ -468,17 +483,20 @@ namespace WOTRMultiplayer.Services
 
         public void OnAreaLoadingComplete()
         {
-            Game.CurrentArea = GameInteraction.GetCurrentArea();
-            Logger.LogInformation("Area scenes loaded. Chapter={Chapter}, AreaName={AreaName}", Game.CurrentArea.Chapter, Game.CurrentArea.Name);
-
-            SetLobbyStage(NetworkLobbyStage.Playing);
-
-            SoftReset();
-
-            UpdateCharactersOwnership();
-
+            var game = Game;
+            var area = GameInteraction.GetCurrentArea();
             lock (ActionLock)
             {
+                if (game == null || !ReferenceEquals(Game, game) || area == null)
+                    return;
+
+                Game.CurrentArea = area;
+                Logger.LogInformation("Area scenes loaded. Chapter={Chapter}, AreaName={AreaName}", area.Chapter, area.Name);
+                SetLobbyStage(NetworkLobbyStage.Playing);
+                SoftReset();
+
+                // A pending lifter or ready list belongs to the previous area.
+                Game.ForcedPause = null;
                 EnsureForcePaused(NetworkForcedPauseReason.AreaLoading);
                 GameInteraction.SetPause(true);
 
@@ -487,6 +505,8 @@ namespace WOTRMultiplayer.Services
                     GlobalMapInteraction.DisableInteractions();
                 }
             }
+
+            UpdateCharactersOwnership();
         }
 
         /// <summary>
@@ -577,11 +597,6 @@ namespace WOTRMultiplayer.Services
                 IsNewGameSequence = false,
             };
             Game.Id = gameId;
-
-            lock (ActionLock)
-            {
-                Game.ForcedPause = null;
-            }
 
             ResetOnSaveLoad();
 
@@ -3192,8 +3207,6 @@ namespace WOTRMultiplayer.Services
         protected void LoadSavedGame()
         {
             ResetOnSaveLoad();
-
-            Game.ForcedPause = null;
             GameInteraction.SetPause(false);
             // it's important to use different loading method for players who joined mid-game
             if (Game.Stage == NetworkLobbyStage.Playing)
@@ -3420,11 +3433,11 @@ namespace WOTRMultiplayer.Services
             }
 
             Game.CurrentArea.Seed = seed;
-            EnvironmentalDelays = CreateEnvironmentalDelaySync(seed);
-            Logger.LogInformation("Area seed has been set. Seed={Seed}", Game.CurrentArea.Seed);
+            EnvironmentalDelays = CreateEnvironmentalDelaySync(seed, Game.AreaInstance);
+            Logger.LogInformation("Area seed has been set. Instance={AreaInstance}, Seed={Seed}", Game.AreaInstance, seed);
         }
 
-        private protected abstract EnvironmentalDelaySync CreateEnvironmentalDelaySync(int seed);
+        private protected abstract EnvironmentalDelaySync CreateEnvironmentalDelaySync(int seed, long instance);
 
         protected NetworkPlayer GetPlayer(long playerId)
         {
@@ -3957,7 +3970,12 @@ namespace WOTRMultiplayer.Services
             };
 
             Game.Id = message.GameId;
-            Game.LoadedSaveSeed = message.LoadedSaveSeed;
+            lock (ActionLock)
+            {
+                Game.LoadedSaveSeed = message.LoadedSaveSeed;
+                EnvironmentalDelays = null;
+                Game.ForcedPause = null;
+            }
 
             if (Game.StartUp.IsNewGameSequence)
             {
@@ -4904,6 +4922,11 @@ namespace WOTRMultiplayer.Services
         private void ResetOnSaveLoad()
         {
             Logger.LogInformation("Reset on save load");
+            lock (ActionLock)
+            {
+                EnvironmentalDelays = null;
+                Game.ForcedPause = null;
+            }
 
             ResetGameIdGenerator();
             ResetGlobalMapCounters();

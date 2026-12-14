@@ -11,6 +11,9 @@ namespace WOTRMultiplayer.Entities
 
         public TimeSpan? RemovalDelay { get; set; }
 
+        // Generic pause acknowledgments must never count as area readiness.
+        internal HashSet<long> AreaReadyPlayers { get; } = [];
+
         public bool IsLifting { get; set; }
     }
 }

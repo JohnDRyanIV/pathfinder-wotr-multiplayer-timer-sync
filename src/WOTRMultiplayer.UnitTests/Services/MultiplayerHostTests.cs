@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using AutoMapper;
 using FakeItEasy;
 using Kingmaker.GameModes;
@@ -90,6 +91,47 @@ namespace WOTRMultiplayer.UnitTests.Services
                 _valueGenerator,
                 _hashService,
                 _mapper);
+        }
+
+        [Test]
+        public void AreaReadyCannotRaceSeedOrReusePreviousAcknowledgments()
+        {
+            var game = _multiplayerHost.Game = new NetworkGame(null)
+            {
+                SessionSeed = -12,
+                LocalPlayerId = 1,
+                Stage = NetworkLobbyStage.Playing,
+                CurrentArea = new Entities.Area.NetworkArea { Id = "same" },
+                ForcedPause = new NetworkForcedPause { Reason = NetworkForcedPauseReason.AreaLoading }
+            };
+            game.Players.Add(new NetworkPlayer(1) { LobbySyncStatus = NetworkLobbySyncStatus.Succeed });
+            game.Players.Add(new NetworkPlayer(2) { LobbySyncStatus = NetworkLobbySyncStatus.Succeed });
+            game.ForcedPause.ReadyPlayers.Add(2);
+            A.CallTo(() => _valueGenerator.GetRandom(IdentifierLifetime.Area, A<string>._)).Returns(new System.Random(123));
+            var ready = FakeUtils.GetNetworkReceiverHandler<ClientAreaLoaded>(_networkServer);
+            Parallel.Invoke(_multiplayerHost.OnAreaLoaded, _multiplayerHost.OnAreaLoaded,
+                () => ready(2, new ClientAreaLoaded { AreaInstance = 0 }));
+            var message = Fake.GetCalls(_networkServer).SelectMany(c => c.Arguments)
+                .OfType<NotifyAreaLoadingCompleted>().Single();
+            Assert.That(message.AreaSeed, Is.EqualTo(game.CurrentArea.Seed).And.Not.Zero);
+            Assert.That(message.AreaInstance, Is.EqualTo(game.AreaInstance));
+            Assert.That(game.ForcedPause.IsLifting, Is.False);
+            var pause = game.ForcedPause;
+            var replacement = new NetworkForcedPause { Reason = NetworkForcedPauseReason.AreaLoading };
+            // Queue the real ContinueWith behind this load on the same exclusive
+            // scheduler. Replace the pause before the continuation can execute.
+            var scheduler = new ConcurrentExclusiveSchedulerPair();
+            Task.Factory.StartNew(() =>
+            {
+                ready(2, new ClientAreaLoaded { AreaInstance = message.AreaInstance });
+                Assert.That(pause.IsLifting, Is.True);
+                game.ForcedPause = replacement;
+            }, default, TaskCreationOptions.None, scheduler.ExclusiveScheduler).GetAwaiter().GetResult();
+            scheduler.Complete();
+            Assert.That(scheduler.Completion.Wait(TimeSpan.FromSeconds(5)), Is.True);
+            Assert.That(game.ForcedPause, Is.SameAs(replacement));
+            A.CallTo(() => _gameInteractionService.SetPause(false)).MustNotHaveHappened();
+            A.CallTo(() => _networkServer.Broadcast(A<NotifyGamePauseEnded>._)).MustNotHaveHappened();
         }
 
         [Test]

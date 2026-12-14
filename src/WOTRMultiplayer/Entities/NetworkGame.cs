@@ -21,6 +21,9 @@ namespace WOTRMultiplayer.Entities
         /// </summary>
         public int SessionSeed { get; set; }
 
+        // High bits identify the session. Only the host advances the low bits.
+        internal long AreaInstance { get; set; }
+
         public NetworkArea CurrentArea { get; set; }
 
         /// <summary>

@@ -1,10 +1,14 @@
 ﻿using System.Collections.Generic;
+using System.Linq;
+using System.Reflection.Emit;
 using HarmonyLib;
 using Kingmaker;
 using Kingmaker.AreaLogic.Cutscenes;
 using Kingmaker.AreaLogic.Cutscenes.Commands;
 using Kingmaker.Blueprints;
 using Kingmaker.Controllers;
+using Kingmaker.Designers.EventConditionActionSystem.Actions;
+using Microsoft.Extensions.Logging;
 
 namespace WOTRMultiplayer.HarmonyPatches.GameInstance
 {
@@ -37,11 +41,76 @@ namespace WOTRMultiplayer.HarmonyPatches.GameInstance
             BlueprintGuid.Parse("8b3077c854e5adf404ccdf84eb285219")
         };
 
+        // Keep the native candidate list, condition checks, FirstTrack branch
+        // and list-pool cleanup. Only the random list lookup changes.
+        [HarmonyPatch(typeof(CutscenePlayerGateData), nameof(CutscenePlayerGateData.SelectTrackToStart))]
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> CutscenePlayerGateData_SelectTrackToStart_Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var code = instructions.ToList();
+            var range = AccessTools.Method(typeof(UnityEngine.Random), nameof(UnityEngine.Random.Range), [typeof(int), typeof(int)]);
+            var getItem = AccessTools.PropertyGetter(typeof(List<CutscenePlayerTrackData>), "Item");
+            var i = code.FindIndex(x => x.Calls(range));
+            if (i < 0 || i + 1 >= code.Count || !code[i + 1].Calls(getItem) || code.FindLastIndex(x => x.Calls(range)) != i)
+            {
+                Main.GetLogger<CutscenePatches>().LogError("Environmental gate selection patch skipped: unexpected SelectTrackToStart IL");
+                return code;
+            }
+
+            // Stack before Range is [eligible tracks, min, max]. Retain labels
+            // and exception boundaries on the existing instructions.
+            code[i].opcode = OpCodes.Ldarg_0;
+            code[i].operand = null;
+            code[i + 1].opcode = OpCodes.Call;
+            code[i + 1].operand = AccessTools.Method(typeof(CutscenePatches), nameof(SelectTrack));
+            return code;
+        }
+
+        private static CutscenePlayerTrackData SelectTrack(List<CutscenePlayerTrackData> eligible, int min, int max, CutscenePlayerGateData gate)
+        {
+            var player = gate.Player;
+            if (Main.Multiplayer.IsActive && !CutsceneController.Skipping && player?.Cutscene != null &&
+                gate.Gate.ActivationMode == Gate.ActivationModeType.RandomTrack &&
+                EnvironmentalScenes.Contains(player.Cutscene.AssetGuid))
+            {
+                var id = $"{player.Cutscene.AssetGuid}:{player.PlayActionId}:{gate.Gate.AssetGuid}";
+                var choice = Main.Multiplayer.SelectEnvironmentalTrack(id, max - min);
+                if (choice.HasValue)
+                {
+                    var track = eligible[min + choice.Value.Index];
+                    if (System.Environment.GetEnvironmentVariable("WOTR_TRACE_DELAYS") == "1")
+                    {
+                        var command = track.Track.Commands[0];
+                        var spell = (command as CommandAction)?.Action?.Actions?.OfType<TrapCastSpell>().FirstOrDefault()?.Spell;
+                        Main.GetLogger<CutscenePatches>().LogInformation(
+                            "Gate selected {GateId} activation {Sequence} track {TrackIndex} of {Count} command {Command} spell {Spell}",
+                            id, choice.Value.Sequence, track.TrackIndex, eligible.Count, command.AssetGuid, spell?.name);
+                    }
+                    return track;
+                }
+            }
+
+            return eligible[UnityEngine.Random.Range(min, max)];
+        }
+
+        // StartCommand clears the per-player data on each new run. Reserve its
+        // sequence before completion order can differ between overlapping tracks.
+        [HarmonyPatch(typeof(CommandDelay), nameof(CommandDelay.OnRun))]
+        [HarmonyPostfix]
+        public static void CommandDelay_OnRun_Postfix(CommandDelay __instance, CutscenePlayerData player, bool skipping)
+        {
+            if (!skipping)
+                SyncDelay(__instance, player, 0, starting: true);
+        }
+
         // The track reads Finished immediately after SetTime and advances on true.
         // Leave explicit interrupts and cinematic skips to the game.
         [HarmonyPatch(typeof(CommandDelay), nameof(CommandDelay.SetTime))]
         [HarmonyPostfix]
         public static void CommandDelay_SetTime_Postfix(CommandDelay __instance, double time, CutscenePlayerData player)
+            => SyncDelay(__instance, player, time, starting: false);
+
+        private static void SyncDelay(CommandDelay __instance, CutscenePlayerData player, double time, bool starting)
         {
             if (!Main.Multiplayer.IsActive || CutsceneController.Skipping ||
                 !EnvironmentalScenes.Contains(player.Cutscene.AssetGuid))
@@ -53,7 +122,9 @@ namespace WOTRMultiplayer.HarmonyPatches.GameInstance
 
             var id = $"{player.Cutscene.AssetGuid}:{player.PlayActionId}:{__instance.AssetGuid}";
             var maximum = __instance.Random ? System.Math.Max(__instance.Time, __instance.MaxTime) : __instance.Time;
-            data.Finished = Main.Multiplayer.TickEnvironmentalDelay(id, data.Finished, time - maximum);
+            var finished = Main.Multiplayer.TickEnvironmentalDelay(id, data, data.Finished, time - maximum, starting);
+            if (!starting)
+                data.Finished = finished;
         }
 
         [HarmonyPatch(typeof(Game), nameof(Game.SkipCutscene))]

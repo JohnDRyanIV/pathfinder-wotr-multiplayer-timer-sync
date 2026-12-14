@@ -297,7 +297,9 @@ namespace WOTRMultiplayer.Abstractions
 
         void OnCutsceneSkip();
 
-        bool TickEnvironmentalDelay(string id, bool locallyFinished, double timePastMaximum);
+        (int Index, long Sequence)? SelectEnvironmentalTrack(string id, int count);
+
+        bool TickEnvironmentalDelay(string id, object run, bool locallyFinished, double timePastMaximum, bool starting);
 
         bool OnTacticalCombatInitialization();
 

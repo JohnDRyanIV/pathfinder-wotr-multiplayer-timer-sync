@@ -19,5 +19,9 @@ namespace WOTRMultiplayer.Networking.Messages.Lobby
         [ProtoMember(3)]
         [LogMe]
         public int SessionSeed { get; set; }
+
+        // A reconnect must not accept queued announcements from before it joined.
+        [ProtoMember(4)]
+        public long AreaInstance { get; set; }
     }
 }

@@ -43,6 +43,7 @@ namespace WOTRMultiplayer.Services
     public class MultiplayerClient : MultiplayerActorBase, IMultiplayerClient
     {
         private readonly INetworkClientConnection _networkClient;
+        private NotifyAreaLoadingCompleted _pendingArea;
 
         public Action OnNetworkError { get; set; }
 
@@ -116,17 +117,27 @@ namespace WOTRMultiplayer.Services
         {
             Logger.LogInformation("Resetting");
 
-            Game = null;
+            lock (ActionLock)
+            {
+                _pendingArea = null;
+                EnvironmentalDelays = null;
+                Game = null;
+            }
 
             _networkClient?.Reset();
         }
 
         public override void OnAreaLoaded()
         {
-            base.OnAreaLoaded();
+            lock (ActionLock)
+            {
+                if (Game?.ForcedPause?.Reason != NetworkForcedPauseReason.AreaLoading ||
+                    Game.ForcedPause.AreaReadyPlayers.Contains(Game.LocalPlayerId))
+                    return;
 
-            var message = new ClientAreaLoaded();
-            Send(message);
+                base.OnAreaLoaded();
+                TryAcceptArea();
+            }
         }
 
         public void OnAfterCueShow(NetworkDialog networkDialog, string cueName, bool hasSystemAnswer)
@@ -591,7 +602,7 @@ namespace WOTRMultiplayer.Services
                .On<NotifyTransitionMapClosed>(OnNotifyTransitionMapClosed)
                .On<NotifyIslandMapEntryChosen>(OnNotifyIslandMapEntryChosen)
                .On<NotifyAreaLoadingCompleted>(OnNotifyAreaLoadingCompleted)
-               .On<NotifyEnvironmentalDelayFinished>((_, message) => EnvironmentalDelays?.Receive(message))
+               .On<NotifyEnvironmentalDelayFinished>(OnEnvironmentalDelayFinished)
 
                // leveling
                .On<NotifyLevelingStarted>(OnNotifyLevelingStarted)
@@ -876,12 +887,57 @@ namespace WOTRMultiplayer.Services
             GameInteraction.ChangeAlushenyrraIslesState(message.Direction);
         }
 
-        private protected override EnvironmentalDelaySync CreateEnvironmentalDelaySync(int seed)
-            => new EnvironmentalDelaySync(seed, null, Logger);
+        private protected override EnvironmentalDelaySync CreateEnvironmentalDelaySync(int seed, long instance)
+            => new EnvironmentalDelaySync(seed, null, Logger, instance);
+
+        private void OnEnvironmentalDelayFinished(long receivedFrom, NotifyEnvironmentalDelayFinished message)
+        {
+            lock (ActionLock)
+            {
+                if (EnvironmentalDelays == null)
+                    Logger.LogDebug("Ignoring delay outside an initialized area {AreaInstance}", message.AreaInstance);
+                else
+                    EnvironmentalDelays.Receive(message);
+            }
+        }
 
         private void OnNotifyAreaLoadingCompleted(long receivedFrom, NotifyAreaLoadingCompleted message)
         {
+            lock (ActionLock)
+            {
+                if (Game == null || (int)(message.AreaInstance >> 32) != Game.SessionSeed ||
+                    message.LoadedSaveSeed != Game.LoadedSaveSeed || (uint)message.AreaInstance <= (uint)Game.AreaInstance ||
+                    (_pendingArea != null && (uint)message.AreaInstance <= (uint)_pendingArea.AreaInstance))
+                {
+                    Logger.LogDebug("Ignoring stale area announcement {AreaInstance}", message.AreaInstance);
+                    return;
+                }
+
+                // The host can finish before our loading process has even started.
+                _pendingArea = message;
+                TryAcceptArea();
+            }
+        }
+
+        private void TryAcceptArea()
+        {
+            if (_pendingArea == null || EnvironmentalDelays != null ||
+                Game.ForcedPause?.Reason != NetworkForcedPauseReason.AreaLoading ||
+                !Game.ForcedPause.AreaReadyPlayers.Contains(Game.LocalPlayerId))
+                return;
+
+            var message = _pendingArea;
+            _pendingArea = null;
+            if (message.LoadedSaveSeed != Game.LoadedSaveSeed || message.AreaId != Game.CurrentArea.Id)
+            {
+                Logger.LogWarning("Ignoring area announcement {AreaInstance} for {RemoteArea}, local area {LocalArea}",
+                    message.AreaInstance, message.AreaId, Game.CurrentArea.Id);
+                return;
+            }
+
+            Game.AreaInstance = message.AreaInstance;
             SetAreaSeed(message.AreaSeed);
+            Send(new ClientAreaLoaded { AreaInstance = Game.AreaInstance });
         }
 
         private void OnNotifyKingdomSettlementUpgraded(long receivedFrom, NotifyKingdomSettlementUpgraded message)
@@ -1689,13 +1745,27 @@ namespace WOTRMultiplayer.Services
 
         private void OnNotifyGamePauseEnded(long playerId, NotifyGamePauseEnded message)
         {
-            if (Game.ForcedPause != null && Game.ForcedPause.Reason == NetworkForcedPauseReason.AreaLoading)
+            lock (ActionLock)
             {
-                GlobalMapInteraction.EnableInteractions();
-            }
+                if (Game == null)
+                    return;
 
-            Game.ForcedPause = null;
-            GameInteraction.SetPause(false);
+                if (Game.ForcedPause?.Reason == NetworkForcedPauseReason.AreaLoading)
+                {
+                    if (EnvironmentalDelays == null || message.AreaInstance != Game.AreaInstance)
+                    {
+                        Logger.LogDebug("Ignoring stale unpause {AreaInstance}, current {Current}", message.AreaInstance, Game.AreaInstance);
+                        return;
+                    }
+
+                    GlobalMapInteraction.EnableInteractions();
+                }
+                else if (message.AreaInstance != 0)
+                    return;
+
+                Game.ForcedPause = null;
+                GameInteraction.SetPause(false);
+            }
         }
 
         private void OnNotifyGameStarted(long playerId, NotifyGameStarted started)
@@ -1799,18 +1869,23 @@ namespace WOTRMultiplayer.Services
 
         private void OnNetworkClientConnected(EndPoint endpoint, string gameCode)
         {
-            Game = new NetworkGame(null)
+            lock (ActionLock)
             {
-                Connectivity = new GameConnectivity
+                _pendingArea = null;
+                EnvironmentalDelays = null;
+                Game = new NetworkGame(null)
                 {
-                    Endpoint = endpoint,
-                    External = string.IsNullOrEmpty(gameCode) ? null : new ExternalConnectivity
+                    Connectivity = new GameConnectivity
                     {
-                        Code = gameCode,
-                        Status = ExternalConnectivityStatus.Connected
+                        Endpoint = endpoint,
+                        External = string.IsNullOrEmpty(gameCode) ? null : new ExternalConnectivity
+                        {
+                            Code = gameCode,
+                            Status = ExternalConnectivityStatus.Connected
+                        }
                     }
-                }
-            };
+                };
+            }
 
             OnConnected?.Invoke(Game.Connectivity);
         }
@@ -1823,6 +1898,13 @@ namespace WOTRMultiplayer.Services
                     InvokeOnNetworkError(WellKnownKeys.MultiplayerClient.Errors.NetworkError.Key, networkError.Reason);
                     break;
                 case NetworkErrorType.Disconnected:
+                    lock (ActionLock)
+                    {
+                        EnvironmentalDelays = null;
+                        _pendingArea = null;
+                        if (Game?.ForcedPause?.Reason == NetworkForcedPauseReason.AreaLoading)
+                            Game.ForcedPause = null;
+                    }
                     if (Game?.Players != null)
                     {
                         // TODO: make a proper cleanup to unblock all possible UI elements as client is in single-player now
@@ -1856,8 +1938,16 @@ namespace WOTRMultiplayer.Services
 
         private void OnGameServerConnectionSucceeded(long playerId, GameServerConnectionSucceeded connectionSucceeded)
         {
-            Game.LocalPlayerId = connectionSucceeded.ClientPlayerId;
-            Game.SessionSeed = connectionSucceeded.SessionSeed;
+            lock (ActionLock)
+            {
+                if (Game == null)
+                    return;
+
+                _pendingArea = null;
+                Game.LocalPlayerId = connectionSucceeded.ClientPlayerId;
+                Game.SessionSeed = connectionSucceeded.SessionSeed;
+                Game.AreaInstance = connectionSucceeded.AreaInstance;
+            }
 
             var settings = Mapper.Map<NetworkGameSettings>(connectionSucceeded.GameSettings);
             GameInteraction.ApplyGameSettings(settings);

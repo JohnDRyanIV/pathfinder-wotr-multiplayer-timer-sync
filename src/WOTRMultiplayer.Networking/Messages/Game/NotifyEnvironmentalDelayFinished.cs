@@ -15,5 +15,8 @@ namespace WOTRMultiplayer.Networking.Messages.Game
 
         [ProtoMember(3)]
         public long Sequence { get; set; }
+
+        [ProtoMember(4)]
+        public long AreaInstance { get; set; }
     }
 }

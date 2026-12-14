@@ -98,12 +98,16 @@ namespace WOTRMultiplayer.Services
                 _networkHost.Reset();
             }
 
-            Game = new NetworkGame(gameStartUp)
+            lock (ActionLock)
             {
-                LocalPlayerId = NetworkConstants.HostPlayerId,
-                Id = gameId,
-                SessionSeed = CreateRandomSeed()
-            };
+                EnvironmentalDelays = null;
+                Game = new NetworkGame(gameStartUp)
+                {
+                    LocalPlayerId = NetworkConstants.HostPlayerId,
+                    Id = gameId,
+                    SessionSeed = CreateRandomSeed()
+                };
+            }
 
             foreach (NetworkPlayerControlledFeature feature in Enum.GetValues(typeof(NetworkPlayerControlledFeature)))
             {
@@ -205,7 +209,11 @@ namespace WOTRMultiplayer.Services
         public void Reset()
         {
             Logger.LogInformation("Resetting");
-            Game = null;
+            lock (ActionLock)
+            {
+                EnvironmentalDelays = null;
+                Game = null;
+            }
 
             _networkHost.Reset();
         }
@@ -242,24 +250,38 @@ namespace WOTRMultiplayer.Services
             return true;
         }
 
-        private protected override EnvironmentalDelaySync CreateEnvironmentalDelaySync(int seed)
+        private protected override EnvironmentalDelaySync CreateEnvironmentalDelaySync(int seed, long instance)
         {
             return new EnvironmentalDelaySync(seed, (id, sequence) => Send(new NotifyEnvironmentalDelayFinished
             {
+                AreaInstance = instance,
                 AreaSeed = seed,
                 DelayId = id,
                 Sequence = sequence
-            }), Logger);
+            }), Logger, instance);
         }
 
         public override void OnAreaLoaded()
         {
-            base.OnAreaLoaded();
+            lock (ActionLock)
+            {
+                if (Game?.ForcedPause?.Reason != NetworkForcedPauseReason.AreaLoading || EnvironmentalDelays != null)
+                    return;
 
-            var areaSeed = CreateRandomSeed();
-            SetAreaSeed(areaSeed);
+                Game.AreaInstance = ((long)Game.SessionSeed << 32) | ((uint)Game.AreaInstance + 1u);
+                SetAreaSeed(CreateRandomSeed());
+                base.OnAreaLoaded();
 
-            TryEndForcedPause(Game.LocalPlayerId);
+                // Publish while paused. Clients echo this load only after their own load completes.
+                Send(new NotifyAreaLoadingCompleted
+                {
+                    AreaInstance = Game.AreaInstance,
+                    AreaId = Game.CurrentArea.Id,
+                    LoadedSaveSeed = Game.LoadedSaveSeed,
+                    AreaSeed = Game.CurrentArea.Seed
+                });
+                TryEndForcedPause(Game.LocalPlayerId);
+            }
         }
 
         public void OnAreaTransition(NetworkAreaTransition areaTransition)
@@ -1984,11 +2006,16 @@ namespace WOTRMultiplayer.Services
         {
             lock (ActionLock)
             {
-                EnsureForcePaused(NetworkForcedPauseReason.AreaLoading);
-                Game.ForcedPause.ReadyPlayers.Add(receivedFrom);
-            }
+                if (Game?.ForcedPause?.Reason != NetworkForcedPauseReason.AreaLoading ||
+                    EnvironmentalDelays == null || message.AreaInstance != Game.AreaInstance ||
+                    !Game.ForcedPause.AreaReadyPlayers.Add(receivedFrom))
+                {
+                    Logger.LogDebug("Ignoring stale or duplicate area acknowledgment {AreaInstance} from {Player}", message.AreaInstance, receivedFrom);
+                    return;
+                }
 
-            TryEndForcedPause(receivedFrom);
+                TryEndForcedPause(receivedFrom);
+            }
         }
 
         private void OnPlayerConnected(long playerId)
@@ -2018,7 +2045,8 @@ namespace WOTRMultiplayer.Services
                     {
                         ClientPlayerId = playerId,
                         GameSettings = Mapper.Map<Networking.Messages.Contracts.NetworkGameSettings>(settings),
-                        SessionSeed = Game.SessionSeed
+                        SessionSeed = Game.SessionSeed,
+                        AreaInstance = Game.AreaInstance
                     };
                     Send(playerId, message);
                 }
@@ -2091,6 +2119,7 @@ namespace WOTRMultiplayer.Services
         {
             lock (ActionLock)
             {
+                Game?.ForcedPause?.AreaReadyPlayers.Remove(playerId);
                 var removedPlayer = CleanupPlayer(playerId);
                 if (removedPlayer == null)
                 {
@@ -2407,12 +2436,14 @@ namespace WOTRMultiplayer.Services
         private List<NetworkPlayer> GetPlayersNotReadyToResume(long requestedByPlayerId)
         {
             var result = new List<NetworkPlayer>();
-            var players = GetSyncedPlayers();
-            foreach (var player in players)
+            var pause = Game.ForcedPause;
+            foreach (var player in GetSyncedPlayers())
             {
-                if (player.Id == requestedByPlayerId
-                    || Game.ForcedPause.ReadyPlayers.Contains(player.Id)
-                    || Game.ForcedPause.Reason != NetworkForcedPauseReason.AreaLoading && player.Id == Game.LocalPlayerId && !GameInteraction.IsPaused)
+                var ready = pause.Reason == NetworkForcedPauseReason.AreaLoading
+                    ? pause.AreaReadyPlayers.Contains(player.Id)
+                    : player.Id == requestedByPlayerId || pause.ReadyPlayers.Contains(player.Id)
+                        || player.Id == Game.LocalPlayerId && !GameInteraction.IsPaused;
+                if (ready)
                 {
                     continue;
                 }
@@ -2427,20 +2458,17 @@ namespace WOTRMultiplayer.Services
         {
             try
             {
-                Logger.LogInformation("Checking if forced pause could be removed. PauseIsNull={PauseIsNull}, IsLifting={IsLifting}, RequestedByPlayer={RequestedByPlayer}", Game.ForcedPause == null, Game.ForcedPause?.IsLifting, requestedByPlayerId);
-
-                if (Game.ForcedPause == null)
-                {
-                    return true;
-                }
-
-                if (Game.ForcedPause.IsLifting)
-                {
-                    return false;
-                }
-
                 lock (ActionLock)
                 {
+                    var pause = Game?.ForcedPause;
+                    if (pause == null)
+                        return true;
+
+                    var areaLoading = pause.Reason == NetworkForcedPauseReason.AreaLoading;
+                    if (pause.IsLifting || areaLoading && (EnvironmentalDelays == null ||
+                        !pause.AreaReadyPlayers.Contains(Game.LocalPlayerId)))
+                        return false;
+
                     var missingPlayer = GetPlayersNotReadyToResume(requestedByPlayerId);
                     if (missingPlayer.Any())
                     {
@@ -2448,37 +2476,29 @@ namespace WOTRMultiplayer.Services
                         return false;
                     }
 
-                    var removalDelay = Game.ForcedPause.RemovalDelay;
+                    var removalDelay = pause.RemovalDelay;
                     var delay = removalDelay.HasValue ? Task.Delay(removalDelay.Value) : Task.CompletedTask;
-                    Game.ForcedPause.IsLifting = true;
-                    if (Game.ForcedPause.Reason == NetworkForcedPauseReason.AreaLoading)
-                    {
-                        var message = new NotifyAreaLoadingCompleted
-                        {
-                            AreaSeed = Game.CurrentArea.Seed
-                        };
-                        Send(message);
-                    }
-
-                    Logger.LogInformation("Forced pause will be lifted soon. Reason={Reason}, RemovalDelay={RemovalDelay}", Game.ForcedPause.Reason, removalDelay.GetValueOrDefault());
+                    pause.IsLifting = true;
+                    var instance = areaLoading ? Game.AreaInstance : 0;
+                    Logger.LogInformation("Forced pause will be lifted soon. Reason={Reason}, RemovalDelay={RemovalDelay}", pause.Reason, removalDelay.GetValueOrDefault());
                     delay.ContinueWith(x =>
                     {
                         try
                         {
-                            GlobalMapInteraction.EnableInteractions();
-
-                            if (Game.ForcedPause == null)
+                            lock (ActionLock)
                             {
-                                Logger.LogWarning("Previous forced pause lifter has been skipped due to null forced pause. Most likely game was quick loaded");
-                                return;
+                                if (!ReferenceEquals(Game?.ForcedPause, pause))
+                                {
+                                    Logger.LogDebug("Discarded superseded pause lifter {AreaInstance}", instance);
+                                    return;
+                                }
+
+                                GlobalMapInteraction.EnableInteractions();
+                                Send(new NotifyGamePauseEnded { AreaInstance = instance });
+                                Game.ForcedPause = null;
+                                GameInteraction.SetPause(false);
+                                Logger.LogInformation("Forced pause has been lifted");
                             }
-
-                            var message = new NotifyGamePauseEnded();
-                            Send(message);
-
-                            Game.ForcedPause = null;
-                            GameInteraction.SetPause(false);
-                            Logger.LogInformation("Forced pause has been lifted");
                         }
                         catch (Exception ex)
                         {
