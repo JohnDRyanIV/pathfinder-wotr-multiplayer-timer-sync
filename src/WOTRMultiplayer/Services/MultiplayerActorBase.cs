@@ -60,6 +60,21 @@ namespace WOTRMultiplayer.Services
 
         private protected EnvironmentalDelaySync EnvironmentalDelays;
 
+        public void RegisterTeslaCast(object context, string evaluator, string spell)
+        {
+            lock (ActionLock)
+            {
+                if (Game?.Stage == NetworkLobbyStage.Playing)
+                    EnvironmentalDelays?.RegisterTeslaCast(context, evaluator, spell);
+            }
+        }
+
+        public SeededContext GetTeslaCast(object context)
+        {
+            lock (ActionLock)
+                return EnvironmentalDelays?.GetTeslaCast(context);
+        }
+
         public (int Index, long Sequence)? SelectEnvironmentalTrack(string id, int count)
         {
             lock (ActionLock)

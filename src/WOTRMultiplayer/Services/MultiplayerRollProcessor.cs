@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Reflection;
 using Kingmaker.GameModes;
+using Kingmaker.UnitLogic.Mechanics;
 using Kingmaker.RuleSystem;
 using Kingmaker.RuleSystem.Rules;
 using Kingmaker.RuleSystem.Rules.Abilities;
@@ -147,7 +148,13 @@ namespace WOTRMultiplayer.Services
                     return null;
                 }
 
-                var value = RollDice(diceRoll, ruleRollDice.DiceFormula);
+                var context = previousEvent switch
+                {
+                    RuleSpellResistanceCheck resistance => resistance.Context,
+                    RuleSavingThrow save => save.Reason?.Context,
+                    _ => null
+                };
+                var value = RollDice(diceRoll, ruleRollDice.DiceFormula, context);
                 return value;
             }
             catch (Exception ex)
@@ -520,7 +527,7 @@ namespace WOTRMultiplayer.Services
                 return null;
             }
 
-            var deterministicRoll = RollDice(dealDamage, diceFormula);
+            var deterministicRoll = RollDice(dealDamage, diceFormula, dealDamage is AbilityDamageRoll ? ruleCalculateDamage.Reason?.Context : null);
             return deterministicRoll;
         }
 
@@ -534,13 +541,15 @@ namespace WOTRMultiplayer.Services
             return d100;
         }
 
-        private int RollDice(NetworkDiceRollBase roll, DiceFormula diceFormula)
+        internal int RollDice(NetworkDiceRollBase roll, DiceFormula diceFormula, MechanicsContext context = null)
         {
             try
             {
                 var rollIdentifier = roll.GetIdString();
 
-                var seededContext = _multiplayerActorAccessor.Current.GetSeededContext();
+                var actor = _multiplayerActorAccessor.Current;
+                var cast = context?.SourceAbilityContext;
+                var seededContext = (cast == null ? null : actor.GetTeslaCast(cast)) ?? actor.GetSeededContext();
                 var identifier = $"{rollIdentifier}_{seededContext.Id}";
                 var random = _valueGenerator.GetRandom(seededContext.Lifetime, identifier);
                 var result = diceFormula.Roll(random);

@@ -35,6 +35,29 @@ namespace WOTRMultiplayer.Services
 
         private readonly Dictionary<string, long> _gateActivations = new();
 
+        // The execution context is only a local lookup key. A projectile may resolve
+        // after another cast from this trap, or across multiple combat turns.
+        private readonly ConditionalWeakTable<object, SeededContext> _casts = new();
+        private readonly Dictionary<string, long> _castCounts = new();
+
+        public void RegisterTeslaCast(object context, string evaluator, string spell)
+        {
+            lock (_timers)
+            {
+                if (_casts.TryGetValue(context, out _))
+                    return;
+
+                _castCounts.TryGetValue(evaluator, out var previous);
+                var sequence = _castCounts[evaluator] = previous + 1;
+                var id = FormattableString.Invariant($"TeslaCast:{areaInstance}:{areaSeed}:{evaluator}:{spell}:{sequence}");
+                _casts.Add(context, new SeededContext { Id = id, Lifetime = IdentifierLifetime.Area });
+                _trace?.LogInformation("Tesla cast registered {CastId}", id);
+            }
+        }
+
+        public SeededContext GetTeslaCast(object context)
+            => context != null && _casts.TryGetValue(context, out var cast) ? cast : null;
+
         // SelectTrackToStart is synchronous. Each gate draws once per activation
         // from its own area stream, independent of frame timing and other gates.
         public (int Index, long Sequence) SelectTrack(string id, int count, IValueGenerator generator)

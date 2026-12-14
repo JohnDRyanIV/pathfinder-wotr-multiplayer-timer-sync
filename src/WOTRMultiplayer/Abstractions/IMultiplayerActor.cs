@@ -299,6 +299,9 @@ namespace WOTRMultiplayer.Abstractions
 
         (int Index, long Sequence)? SelectEnvironmentalTrack(string id, int count);
 
+        void RegisterTeslaCast(object context, string evaluator, string spell);
+        SeededContext GetTeslaCast(object context);
+
         bool TickEnvironmentalDelay(string id, object run, bool locallyFinished, double timePastMaximum, bool starting);
 
         bool OnTacticalCombatInitialization();

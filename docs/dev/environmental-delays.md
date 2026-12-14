@@ -53,6 +53,12 @@ Double-click **Launch WOTR Tests.bat** at the repository root. It expects the ex
 
 For the serpent trap, load a save in The Enigma with the trap still active after visiting another area. Trigger the cones several times. Compare Gate selected entries in each test copy's Mods/00_WOTRMultiplayer/logs by area instance, gate ID and activation. Check command and spell names, then compare RuleSavingThrow entries for the same caster, target, DC and occurrence. A difference in target lists needs separate investigation.
 
+## Blackwater boss test
+
+Load a save just before confronting Hundred-Face. Start the fight and leave the force field up long enough for the first wave. Defeat a reinforcement and observe a replacement before disabling the field. Compare the four LastBossAddsSpawn scenes independently by area instance, delay ID and sequence. Each starts with a random 2-10 second delay, a door action and a one-second delay before a fixed summon. Another one-second delay follows in a later track.
+
+Check for missing starts and timeouts, then independently compare unit IDs, spawn order and combat rounds on both peers. Two scenes summon the same Kalavakus blueprint. Repeat after reloading and check that disabling the field stops the scenes on both peers.
+
 ## Enigma test results
 
 On December 14, 2026, two local game instances loaded The Enigma, Blackwater and The Enigma again. The upstream build at `640a7a49` had previously selected acid on the host and death on the client for the same serpent trap.
@@ -60,3 +66,25 @@ On December 14, 2026, two local game instances loaded The Enigma, Blackwater and
 With this patch, the client received and released all 92 host timer completions without duplicates or timeouts. All 46 gate choices matched in order. The serpent trap produced 18 fire, 12 acid, 8 death and 8 cold selections. All 81 saving throws matched by cast, target, identifier and value. The 89 resistance checks matched when compared without regard to order. All 10 logged damage rolls matched in order.
 
 Character processing order sometimes differed within a cast. These checks do not establish identical final HP or effects. Separate PCs, network latency and reconnects still need live testing.
+
+## Blackwater Tesla targeting
+
+Before the targeting change, both test peers processed four Lightning Bolt casts from Tesla traps 3 and 4. Only five of 17 spell resistance checks matched by trap, activation and unit. The original logs did not include the aim point.
+
+TeslaTrapPatches replaces the final party draw in RandomPartyUnit.GetValueInternal only for the four serialized Tesla TargetPoint.Unit evaluator names during multiplayer play. The game still filters candidates. Each trap uses an independent area stream keyed by its evaluator name and selects from candidates sorted by ordinal unit ID. This requires matching eligible IDs and evaluation counts. Empty lists follow the original fallback.
+
+With WOTR_TRACE_DELAYS=1 compare Tesla aim records by evaluator and activation within each area instance. Check candidate IDs, chosen unit and position before comparing the nearest Lightning Bolt resistance checks, saves and damage for that trap actor. The spell travels along a line, so even matching aim units can produce different hits if positions differ. Verify live after a fresh area load.
+
+## Blackwater Tesla rolls across turn changes
+
+The first targeting test matched the aim coordinates for six casts and all 23 resistance targets. One cast reached a character before the turn seed changed on the host and after it changed on the client. Swapping only the turn seed reproduced all three differences offline (resistance, Reflex and damage).
+
+For the four Tesla evaluators, capture RuleCastSpell.Context before the game triggers the rule. Each area holds a weak lookup from the local execution context to an area-lifetime identifier built from the area instance, area seed, evaluator, spell and cast count for that evaluator. Roll identifiers still include the affected unit and roll type. The local object reference never contributes to the seed. Other casts use the existing seed selection.
+
+With WOTR_TRACE_DELAYS=1, compare Tesla cast registered entries by evaluator and sequence. For each bolt check that its resistance, save and ability damage identifiers contain the same TeslaCast suffix and use Area lifetime, including when the next turn begins mid-flight. Compare results per unit. A CombatTurn roll from the Tesla actor indicates a missing association. Confirm ordinary combat rolls still use the turn seed. Matching rolls alone do not prove matching final HP.
+
+### Local Blackwater regression results
+
+Two instances on one PC agreed on all 25 observed turn starts, all 19 timer completions and the order and IDs of four reinforcements. No timer timed out. Both peers logged the same candidates, aims and positions for four casts by traps 3 and 4. All 13 resistance checks, 13 saves and four damage rolls matched by full identifier and value when compared without regard to within-cast order. All used the cast-specific area context.
+
+For the first shot from trap 4, the host rolled 40 for damage 16 ms before sending the next turn start. The client received that turn start and rolled 40 for the same character 23 ms later. This exercises the previously failing turn boundary. Final HP, traps 1 and 2 with this build, replacement waves and separate PCs still need live checks.

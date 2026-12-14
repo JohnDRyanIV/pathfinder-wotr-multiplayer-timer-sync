@@ -360,6 +360,8 @@ namespace WOTRMultiplayer.Abstractions
 
         (int Index, long Sequence)? SelectEnvironmentalTrack(string id, int count);
 
+        void RegisterTeslaCast(object context, string evaluator, string spell);
+
         bool TickEnvironmentalDelay(string id, object run, bool locallyFinished, double timePastMaximum, bool starting);
 
         void OnAreaTransition(NetworkAreaTransition areaTransition);

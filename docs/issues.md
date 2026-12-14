@@ -1,10 +1,10 @@
 ## Most impactful desync issues (as of now)
 - **Opportunity attacks** - sometimes they don't trigger for everyone in the lobby.
 - **The Last Sarkorians (Ulbrig DLC)** - undead swamp encounter can enter infinite combat.
-- **Blackwater boss** - random unit spawns are desynced.
+- **Blackwater boss** - reinforcement spawns have differed between peers. The four reinforcement scenes now use host-controlled delays. In one two-instance test, four reinforcements matched by blueprint, unit ID, spawn order and number of turns started. Replacement waves and separate PCs still need verification.
 - **Environmental effects** - the host now signals when selected cutscene delays finish. All players need the same build. Before the area handshake changes, two local clients running 2.7.0x matched timer events across all five Enigma trap scenes and the left giant in Drezen. Matching timers alone does not guarantee identical targets or damage.
   - Act 2, Siege of Drezen — both giant attack timers are included. Bombardment damage remains disabled because target selection and hits can still differ.
-  - Blackwater — covers the four Tesla traps and chemical lab fire. In a two-client test, both entrance traps matched through cooldown and a second firing cycle. To reproduce, load a save from before the first arena door closes, enter the room and advance combat turns. Walking back to the turrets after clearing the fight does not replay the entrance sequence. Random boss spawns are separate.
+  - Blackwater — covers the four Tesla traps and chemical lab fire. In a two-client test, both entrance traps matched through cooldown and a second firing cycle. To reproduce, load a save from before the first arena door closes, enter the room and advance combat turns. Walking back to the turrets after clearing the fight does not replay the entrance sequence. The boss reinforcement test is separate from this entrance test.
   - Act 5, Iz — Blood Rain remains unresolved.
   - Act 5, The Enigma — covers five trap scenes and the infinite mummy summoning sequences.
   - Every player must update together. The area loading pause waits for acknowledgments of the host's current load. An older build cannot acknowledge it.

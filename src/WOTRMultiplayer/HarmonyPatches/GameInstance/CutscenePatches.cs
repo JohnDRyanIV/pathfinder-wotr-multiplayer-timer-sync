@@ -25,6 +25,11 @@ namespace WOTRMultiplayer.HarmonyPatches.GameInstance
             BlueprintGuid.Parse("e10085c13eee4823ac81ec7ffeb12d48"),
             BlueprintGuid.Parse("f9b0344736ba4e0da4b5feaacd715f4e"),
             BlueprintGuid.Parse("931f4cc4358b00147898944e1d936fc8"),
+            // Blackwater LastBossAddsSpawn1-4 each start with a random 2-10 second delay.
+            BlueprintGuid.Parse("7d100b36500268643a4f1b8933eb9c5f"),
+            BlueprintGuid.Parse("71c08530a8bf0874497c2b0dfa443694"),
+            BlueprintGuid.Parse("0eab2a3ddd2c02f46bf674cd4e461d72"),
+            BlueprintGuid.Parse("c6fe4ed122ff29b4fad095062b71e06a"),
             // The Enigma (AreshkagalDungeon) FlavorTrap tracks
             BlueprintGuid.Parse("eaec488abc2985f4b56200634326a7a3"),
             BlueprintGuid.Parse("37275bc2c9e2f0149cfb268db5abb72c"),

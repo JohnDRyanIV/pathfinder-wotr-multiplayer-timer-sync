@@ -2847,6 +2847,9 @@ namespace WOTRMultiplayer.Services
             }
         }
 
+        public void RegisterTeslaCast(object context, string evaluator, string spell)
+            => _multiplayerActorAccessor.Current?.RegisterTeslaCast(context, evaluator, spell);
+
         public (int Index, long Sequence)? SelectEnvironmentalTrack(string id, int count)
             => _multiplayerActorAccessor.Current?.SelectEnvironmentalTrack(id, count);
 
