@@ -58,6 +58,13 @@ namespace WOTRMultiplayer.Services
 
         private DateTime? _pauseCooldown;
 
+        private protected volatile EnvironmentalDelaySync EnvironmentalDelays;
+
+        public bool TickEnvironmentalDelay(string id, bool locallyFinished, double timePastMaximum)
+            => Game?.Stage == NetworkLobbyStage.Playing
+                ? EnvironmentalDelays?.Tick(id, locallyFinished, timePastMaximum) ?? locallyFinished
+                : locallyFinished;
+
         public NetworkArea CurrentArea => Game.CurrentArea;
 
         public bool IsInCombat => Game?.Combat != null;
@@ -3226,6 +3233,7 @@ namespace WOTRMultiplayer.Services
         protected void SoftReset()
         {
             Logger.LogInformation("Doing soft reset");
+            EnvironmentalDelays = null;
             Game.StartUp = null;
             Game.Combat = null;
             Game.ArmyCombat = null;
@@ -3412,8 +3420,11 @@ namespace WOTRMultiplayer.Services
             }
 
             Game.CurrentArea.Seed = seed;
+            EnvironmentalDelays = CreateEnvironmentalDelaySync(seed);
             Logger.LogInformation("Area seed has been set. Seed={Seed}", Game.CurrentArea.Seed);
         }
+
+        private protected abstract EnvironmentalDelaySync CreateEnvironmentalDelaySync(int seed);
 
         protected NetworkPlayer GetPlayer(long playerId)
         {

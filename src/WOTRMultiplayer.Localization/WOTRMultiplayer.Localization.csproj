@@ -9,6 +9,6 @@
 	  <ProjectReference Include="..\WOTRMultiplayer.Localization.Generator\WOTRMultiplayer.Localization.Generator.csproj" />
 	</ItemGroup>
 	<Target Name="PreBuild" BeforeTargets="PreBuildEvent">
-		<Exec Command="$(ProjectDir)..\WOTRMultiplayer.Localization.Generator\bin\$(Configuration)\net481\WOTRMultiplayer.Localization.Generator.exe" />
+		<Exec Command="&quot;$(ProjectDir)..\WOTRMultiplayer.Localization.Generator\bin\$(Configuration)\net481\WOTRMultiplayer.Localization.Generator.exe&quot;" />
 	</Target>
 </Project>

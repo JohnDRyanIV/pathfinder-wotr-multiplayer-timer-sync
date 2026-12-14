@@ -242,6 +242,16 @@ namespace WOTRMultiplayer.Services
             return true;
         }
 
+        private protected override EnvironmentalDelaySync CreateEnvironmentalDelaySync(int seed)
+        {
+            return new EnvironmentalDelaySync(seed, (id, sequence) => Send(new NotifyEnvironmentalDelayFinished
+            {
+                AreaSeed = seed,
+                DelayId = id,
+                Sequence = sequence
+            }), Logger);
+        }
+
         public override void OnAreaLoaded()
         {
             base.OnAreaLoaded();

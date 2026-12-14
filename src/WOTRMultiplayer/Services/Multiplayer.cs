@@ -2847,6 +2847,9 @@ namespace WOTRMultiplayer.Services
             }
         }
 
+        public bool TickEnvironmentalDelay(string id, bool locallyFinished, double timePastMaximum)
+            => _multiplayerActorAccessor.Current?.TickEnvironmentalDelay(id, locallyFinished, timePastMaximum) ?? locallyFinished;
+
         public void OnCutsceneSkip()
         {
             try

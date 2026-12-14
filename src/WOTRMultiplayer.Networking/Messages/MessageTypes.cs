@@ -299,7 +299,8 @@
             ClientArmyCombatTurnSynchronized,
             ClientDialogCueAnswerSelected,
             NotifyDialogCueAnswerSelectionDenied,
-            NotifyDialogCueWitnessedByAll
+            NotifyDialogCueWitnessedByAll,
+            NotifyEnvironmentalDelayFinished
         }
 
         public static class Mods

@@ -358,6 +358,8 @@ namespace WOTRMultiplayer.Abstractions
 
         void OnCutsceneSkip();
 
+        bool TickEnvironmentalDelay(string id, bool locallyFinished, double timePastMaximum);
+
         void OnAreaTransition(NetworkAreaTransition areaTransition);
 
         void OnTacticalCombatAccelerationChanged(bool value);

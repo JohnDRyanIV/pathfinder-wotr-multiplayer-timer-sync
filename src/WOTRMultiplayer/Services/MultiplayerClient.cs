@@ -591,6 +591,7 @@ namespace WOTRMultiplayer.Services
                .On<NotifyTransitionMapClosed>(OnNotifyTransitionMapClosed)
                .On<NotifyIslandMapEntryChosen>(OnNotifyIslandMapEntryChosen)
                .On<NotifyAreaLoadingCompleted>(OnNotifyAreaLoadingCompleted)
+               .On<NotifyEnvironmentalDelayFinished>((_, message) => EnvironmentalDelays?.Receive(message))
 
                // leveling
                .On<NotifyLevelingStarted>(OnNotifyLevelingStarted)
@@ -874,6 +875,9 @@ namespace WOTRMultiplayer.Services
         {
             GameInteraction.ChangeAlushenyrraIslesState(message.Direction);
         }
+
+        private protected override EnvironmentalDelaySync CreateEnvironmentalDelaySync(int seed)
+            => new EnvironmentalDelaySync(seed, null, Logger);
 
         private void OnNotifyAreaLoadingCompleted(long receivedFrom, NotifyAreaLoadingCompleted message)
         {
