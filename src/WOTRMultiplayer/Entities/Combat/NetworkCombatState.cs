@@ -6,6 +6,12 @@ namespace WOTRMultiplayer.Entities.Combat
 {
     public class NetworkCombatState
     {
+        internal List<Networking.Messages.Contracts.MechanicalEvent> Events { get; set; } = [];
+
+        internal int RoundCombatSeed { get; set; }
+
+        internal System.Func<bool> StillCurrent { get; set; }
+
         public int RoundNumber { get; set; }
 
         public bool HasSurpriseRound { get; set; }

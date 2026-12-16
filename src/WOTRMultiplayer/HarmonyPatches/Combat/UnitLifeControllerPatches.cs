@@ -11,6 +11,7 @@ namespace WOTRMultiplayer.HarmonyPatches.Combat
         [HarmonyPostfix]
         public static void UnitLifeController_OnUnitDeath_Postfix(UnitEntityData unit)
         {
+            SpiderTrace.Record(unit, "death");
             if (!Main.Multiplayer.IsActive || !unit.State.IsFinallyDead)
             {
                 return;

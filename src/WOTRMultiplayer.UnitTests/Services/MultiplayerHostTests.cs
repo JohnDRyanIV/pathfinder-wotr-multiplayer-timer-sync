@@ -50,6 +50,345 @@ namespace WOTRMultiplayer.UnitTests.Services
         private IValueGenerator _valueGenerator;
         private IMapper _mapper;
 
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        public void RemoteDeathReleasesOnlyItsOriginalTurn(bool betweenTurns, bool replacedCombat)
+        {
+            var original = new NetworkCombatTurn { UnitId = "actor", LockCounter = 1 };
+            var next = new NetworkCombatTurn { UnitId = "actor", LockCounter = 2 };
+            var combat = new NetworkCombat { Turn = betweenTurns ? null : original };
+            var game = _multiplayerHost.Game = new NetworkGame(null) { Combat = combat };
+            var player = new NetworkPlayer(2);
+            game.Players.Add(player);
+            A.CallTo(() => _multiplayerSettingsProvider.GetSettings()).Returns(new NetworkMultiplayerSettings());
+            A.CallTo(() => _combatInteractionService.IsRiderActive()).Invokes(() =>
+            {
+                if (replacedCombat) game.Combat = new NetworkCombat();
+                game.Combat.Turn = next;
+            }).Returns(false);
+            var receive = FakeUtils.GetNetworkReceiverHandler<NotifyUnitKilled>(_networkServer);
+            receive(2, new NotifyUnitKilled { PlayerId = 2, UnitId = "victim" });
+            Assert.That(game.Combat.Turn, Is.SameAs(next));
+            Assert.That(next.LockCounter, Is.EqualTo(2));
+            Assert.That(original.LockCounter, Is.EqualTo(1));
+            var kill = A.CallTo(() => _combatInteractionService.KillUnit(player, "victim"));
+            if (replacedCombat) kill.MustNotHaveHappened();
+            else kill.MustHaveHappenedOnceExactly();
+        }
+
+        [Test]
+        public void RemoteDeathDuringKillCannotResetReusedRiderId()
+        {
+            var original = new NetworkCombatTurn { UnitId = "actor" };
+            var next = new NetworkCombatTurn { UnitId = "actor", LockCounter = 1 };
+            var combat = new NetworkCombat { Turn = original };
+            var game = _multiplayerHost.Game = new NetworkGame(null) { Combat = combat };
+            var player = new NetworkPlayer(2);
+            game.Players.Add(player);
+            A.CallTo(() => _multiplayerSettingsProvider.GetSettings()).Returns(new NetworkMultiplayerSettings());
+            var held = 0;
+            A.CallTo(() => _combatInteractionService.KillUnit(player, "actor")).Invokes(() =>
+            {
+                held = original.LockCounter;
+                combat.Turn = next;
+            }).Returns(true);
+            FakeUtils.GetNetworkReceiverHandler<NotifyUnitKilled>(_networkServer)(2,
+                new NotifyUnitKilled { PlayerId = 2, UnitId = "actor" });
+            Assert.That(held, Is.EqualTo(1));
+            Assert.That(original.LockCounter, Is.Zero);
+            Assert.That(combat.Turn, Is.SameAs(next));
+            Assert.That(next.LockCounter, Is.EqualTo(1));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void MechanicalCapabilityIsKnownBeforeFirstRound(bool legacy)
+        {
+            var combat = new NetworkCombat { Stage = NetworkCombatStage.Finalizing, Seed = 72 };
+            var game = _multiplayerHost.Game = new NetworkGame(null) { Combat = combat };
+            var init = FakeUtils.GetNetworkReceiverHandler<ClientCombatInitializationCompleted>(_networkServer);
+            init(2, new ClientCombatInitializationCompleted { MechanicalStamp = "stale" });
+            Assert.That(combat.PlayersFinishedStartupSequence, Is.Empty);
+            init(2, ProtoBuf.Serializer.DeepClone(new ClientCombatInitializationCompleted
+            {
+                MechanicalStamp = legacy ? null : combat.Events.Stamp(game)
+            }));
+            Assert.That(combat.PlayersFinishedStartupSequence.ContainsKey(2), Is.True);
+            combat.Stage = NetworkCombatStage.Running;
+            var effect = new Entities.AreaEffects.NetworkAreaEffect { Id = "cloud", RoundAction = new() };
+            Assert.That(_multiplayerHost.OnAreaEffectTriggered(effect), Is.True);
+            Assert.That(effect.Recording, Is.EqualTo(!legacy));
+            Assert.That(combat.TriggeredAreaEffects.Contains(effect), Is.EqualTo(legacy));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void FullAttackRequiresEveryPeerAndStopsAtTurnReplacement(bool both)
+        {
+            var combat = new NetworkCombat { Stage = NetworkCombatStage.Finalizing, Seed = 72 };
+            var game = _multiplayerHost.Game = new NetworkGame(null)
+            {
+                Stage = NetworkLobbyStage.Playing, Combat = combat, LocalPlayerId = NetworkConstants.HostPlayerId
+            };
+            var init = FakeUtils.GetNetworkReceiverHandler<ClientCombatInitializationCompleted>(_networkServer);
+            foreach (var id in new long[] { NetworkConstants.HostPlayerId, 1, 2 })
+            {
+                game.Players.Add(new NetworkPlayer(id) { LobbySyncStatus = NetworkLobbySyncStatus.Succeed });
+                if (id != NetworkConstants.HostPlayerId)
+                    init(id, new ClientCombatInitializationCompleted
+                    {
+                        MechanicalStamp = combat.Events.Stamp(game), FullAttackDecisions = id == 1 || both
+                    });
+            }
+
+            combat.Stage = NetworkCombatStage.Running;
+            var turn = combat.Turn = new NetworkCombatTurn { Stage = NetworkCombatTurnStage.StartSynchronization, UnitId = "balor" };
+            combat.PlayersNextTurnInitialization[turn.UnitId] = new HashSet<long>(game.Players.Select(p => p.Id));
+            combat.PlayersNextTurnSynchronization[turn.UnitId] = new HashSet<long> { NetworkConstants.HostPlayerId, 1 };
+            var ready = FakeUtils.GetNetworkReceiverHandler<ClientCombatTurnStartSynchronized>(_networkServer);
+            ready(2, new ClientCombatTurnStartSynchronized { UnitId = turn.UnitId, MechanicalStamp = combat.Events.Stamp(game) });
+            A.CallTo(() => _networkServer.Broadcast(A<NotifyCombatTurnStarted>.That.Matches(m => m.FullAttackDecisions == both)))
+                .MustHaveHappenedOnceExactly();
+            Assert.That(_multiplayerHost.AttackTurn != null, Is.EqualTo(both));
+            if (!both)
+                return;
+
+            var seq = turn.Attacks.Begin("first", 7);
+            seq.Send(1, "next", true);
+            combat.Turn = new NetworkCombatTurn();
+            seq.Send(2, "stale");
+            foreach (var id in new long[] { 1, 2 })
+                A.CallTo(() => _networkServer.Send(id, A<NotifyFullAttackDecision>._)).MustHaveHappenedOnceExactly();
+        }
+
+        [Test]
+        public void MechanicalRoundCapturesAreIndependentAndSeededBeforeTheTurn()
+        {
+            var combat = new NetworkCombat { Stage = NetworkCombatStage.Running, Seed = 777 };
+            var game = _multiplayerHost.Game = new NetworkGame(null) { Combat = combat, AreaInstance = 6 };
+            foreach (var id in new[] { "a", "b", "a" })
+            {
+                var area = new Entities.AreaEffects.NetworkAreaEffect
+                {
+                    Id = id, RoundAction = new() { SourceId = id, Kind = 1, BlueprintId = "spell" }
+                };
+                Assert.That(_multiplayerHost.OnAreaEffectTriggered(area), Is.True);
+                Assert.That(area.Recording, Is.True);
+                Assert.That(area.RoundCombatSeed, Is.EqualTo(777));
+                area.Recording = false;
+            }
+            Assert.That(combat.TriggeredAreaEffects, Is.Empty);
+            combat.Turn = new NetworkCombatTurn { UnitId = "next", Stage = NetworkCombatTurnStage.StartSynchronization };
+            var before = combat.Events.Stamp(game);
+            var ready = FakeUtils.GetNetworkReceiverHandler<ClientCombatTurnStarted>(_networkServer);
+            ready(2, new ClientCombatTurnStarted { UnitId = "next" });
+            Assert.That(combat.Events.LegacyPeers, Is.Empty);
+            Assert.That(combat.PlayersNextTurnInitialization, Is.Empty);
+            var batch = combat.Events.Drain(game);
+            Assert.That(batch.Events.Select(e => e.SourceId), Is.EqualTo(new[] { "a", "b", "a" }));
+            var receive = FakeUtils.GetNetworkReceiverHandler<ClientCombatTurnStartSynchronized>(_networkServer);
+            receive(2, new ClientCombatTurnStartSynchronized { UnitId = "next", MechanicalStamp = before });
+            Assert.That(combat.PlayersNextTurnSynchronization, Is.Empty);
+        }
+
+        [Test]
+        public void OpeningAreaEffectKeepsHostSeedThroughInitializationMessage()
+        {
+            var combat = new NetworkCombat();
+            _multiplayerHost.Game = new NetworkGame(null) { Combat = combat };
+            var effect = new Entities.AreaEffects.NetworkAreaEffect { Id = "gaze" };
+            Assert.That(_multiplayerHost.OnAreaEffectTriggered(effect), Is.True);
+            Assert.That(effect.OpeningSeedId, Does.Contain("CombatSeed=0,"));
+
+            combat.Seed = 43607484;
+            var message = new NotifyCombatInitializationRequired
+            {
+                CombatSeed = combat.Seed,
+                TriggeredAreaEffects = _mapper.Map<List<Networking.Messages.Contracts.NetworkAreaEffect>>(combat.TriggeredAreaEffects)
+            };
+            var copy = ProtoBuf.Serializer.DeepClone(message);
+            var replay = _mapper.Map<Entities.AreaEffects.NetworkAreaEffect>(copy.TriggeredAreaEffects.Single());
+            Assert.That(replay.OpeningSeedId, Is.EqualTo(effect.OpeningSeedId));
+            Assert.That(copy.CombatSeed, Is.EqualTo(43607484));
+
+            combat.IsStarted = true;
+            var later = new Entities.AreaEffects.NetworkAreaEffect { Id = "later" };
+            Assert.That(_multiplayerHost.OnAreaEffectTriggered(later), Is.True);
+            Assert.That(later.OpeningSeedId, Is.Null);
+        }
+
+        [Test]
+        public void EndBarrierRejectsPreviousTurnOfSameUnit()
+        {
+            var turn = ThreePlayerTurn(NetworkCombatTurnStage.EndSynchronization);
+            turn.SnapshotStamp = "1/2/3/4";
+            turn.Seed = 12;
+            var ack = new ClientCombatTurnEndSynchronized { PlayerId = 1, UnitId = turn.UnitId, TurnStamp = turn.EndStamp };
+            var ready = FakeUtils.GetNetworkReceiverHandler<ClientCombatTurnEndSynchronized>(_networkServer);
+            turn.Seed = 13;
+            ready(1, ProtoBuf.Serializer.DeepClone(ack));
+            Assert.That(turn.PlayersEndTurnSynchronization, Is.Empty);
+            ack.TurnStamp = turn.EndStamp;
+            ready(1, ProtoBuf.Serializer.DeepClone(ack));
+            Assert.That(turn.PlayersEndTurnSynchronization, Does.Contain(1L));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void TurnEndGuardRequiresOutstandingDeadUnitCorrection(bool replaced)
+        {
+            var turn = ThreePlayerTurn(NetworkCombatTurnStage.Starting);
+            var game = _multiplayerHost.Game;
+            var combat = game.Combat;
+            Func<bool> begin = null;
+            A.CallTo(() => _combatInteractionService.KillUnitAndResetTurnAsync(A<NetworkPlayer>._, turn.UnitId, A<Func<bool>>._))
+                .Invokes((NetworkPlayer player, string unitId, Func<bool> guard) => begin = guard);
+            var respond = FakeUtils.GetNetworkReceiverHandler<ClientInvalidUnitTurnStartRequested>(_networkServer);
+            var message = new ClientInvalidUnitTurnStartRequested { UnitId = turn.UnitId, MechanicalStamp = combat.Events.Stamp(game) };
+            respond(1, message);
+            Assert.That(begin == null, Is.True);
+            turn.PendingOrderCorrections.Add(1);
+            respond(1, new ClientInvalidUnitTurnStartRequested { UnitId = turn.UnitId, MechanicalStamp = "old" });
+            Assert.That(begin == null, Is.True);
+            respond(1, ProtoBuf.Serializer.DeepClone(message));
+            respond(1, message);
+            Assert.That(combat.Turn, Is.SameAs(turn));
+            A.CallTo(() => _combatInteractionService.KillUnitAndResetTurnAsync(A<NetworkPlayer>._, turn.UnitId, A<Func<bool>>._))
+                .MustHaveHappenedOnceExactly();
+            var replacement = new NetworkCombatTurn { UnitId = turn.UnitId, Stage = turn.Stage };
+            if (replaced)
+                combat.Turn = replacement;
+            Assert.That(begin(), Is.EqualTo(!replaced));
+            Assert.That(combat.Turn, Is.SameAs(replaced ? replacement : null));
+            Assert.That(begin(), Is.False);
+        }
+
+        [TestCase("all")]
+        [TestCase("mixed")]
+        [TestCase("unfinished")]
+        [TestCase("disabled")]
+        [NonParallelizable]
+        public void ExitRoundsOnlyPublishCompletedNegotiatedCaptures(string mode)
+        {
+            const string flag = "WOTR_EXPERIMENT_EXIT";
+            var previous = Environment.GetEnvironmentVariable(flag);
+            try
+            {
+                Environment.SetEnvironmentVariable(flag, mode == "disabled" ? null : "1");
+                ThreePlayerTurn(NetworkCombatTurnStage.Starting);
+                var combat = _multiplayerHost.Game.Combat;
+                combat.Events.ExitPeers.Add(1);
+                if (mode != "mixed") combat.Events.ExitPeers.Add(2);
+                var capture = new Entities.AreaEffects.NetworkAreaEffect
+                {
+                    Id = "area", Recording = mode == "unfinished",
+                    RoundAction = new Networking.Messages.Contracts.MechanicalEvent
+                    {
+                        Kind = Networking.Messages.Contracts.MechanicalEvent.AreaRound, SourceId = "area",
+                        BlueprintId = "b21bc337e2beaa74b8823570cd45d6dd", Targets = ["mage"]
+                    }
+                };
+                combat.Events.Record(capture.RoundAction, capture);
+                Assert.That(_multiplayerHost.ClosingTurnReserved(), Is.False);
+                combat.ExitAnnounced = true;
+                Assert.That(_multiplayerHost.ClosingTurnReserved(), Is.EqualTo(mode == "all"));
+                combat.ExitAnnounced = false;
+                _multiplayerHost.CombatEnded();
+                Assert.That(_multiplayerHost.ClosingTurnReserved(), Is.False);
+                Assert.That(_multiplayerHost.Game.Combat, Is.Null);
+                foreach (long id in new long[] { 1, 2 })
+                {
+                    var call = A.CallTo(() => _networkServer.Send(id, A<NotifyCombatExitRounds>._));
+                    if (mode == "all") call.MustHaveHappenedOnceExactly();
+                    else call.MustNotHaveHappened();
+                }
+            }
+            finally { Environment.SetEnvironmentVariable(flag, previous); }
+        }
+
+        private NetworkCombatTurn ThreePlayerTurn(NetworkCombatTurnStage stage)
+        {
+            A.CallTo(() => _combatInteractionService.PostTurnCheck(A<Action>._))
+                .Invokes((Action check) => check());
+            var turn = new NetworkCombatTurn { Stage = stage, UnitId = "regill" };
+            var combat = new NetworkCombat { Stage = NetworkCombatStage.Running, Seed = 72, Turn = turn };
+            var game = _multiplayerHost.Game = new NetworkGame(null)
+            {
+                Stage = NetworkLobbyStage.Playing, Combat = combat, LocalPlayerId = NetworkConstants.HostPlayerId
+            };
+            foreach (var id in new long[] { NetworkConstants.HostPlayerId, 1, 2 })
+                game.Players.Add(new NetworkPlayer(id) { Name = $"player{id}", IsHost = id == NetworkConstants.HostPlayerId,
+                    LobbySyncStatus = NetworkLobbySyncStatus.Succeed });
+            return turn;
+        }
+
+        [TestCase(1)]
+        [TestCase(2)]
+        public void EndBarrierTracksRemainingPlayersAfterDisconnect(long leaving)
+        {
+            var turn = ThreePlayerTurn(NetworkCombatTurnStage.EndSynchronization);
+            turn.PlayersEndTurnInitialization.UnionWith([NetworkConstants.HostPlayerId, 1, 2]);
+            turn.PlayersEndTurnSynchronization.UnionWith([NetworkConstants.HostPlayerId, 1]);
+            _networkServer.OnPlayerDisconnected(leaving);
+
+            var ready = FakeUtils.GetNetworkReceiverHandler<ClientCombatTurnEndSynchronized>(_networkServer);
+            if (leaving == 1)
+            {
+                ready(1, new ClientCombatTurnEndSynchronized { PlayerId = 1, UnitId = turn.UnitId });
+                ready(2, new ClientCombatTurnEndSynchronized { PlayerId = 2, UnitId = "stale" });
+                Assert.That(turn.Stage, Is.EqualTo(NetworkCombatTurnStage.EndSynchronization));
+                ready(2, new ClientCombatTurnEndSynchronized { PlayerId = 2, UnitId = turn.UnitId });
+            }
+            Assert.That(turn.Stage, Is.EqualTo(NetworkCombatTurnStage.Ended));
+            ready(3 - leaving, new ClientCombatTurnEndSynchronized { PlayerId = 3 - leaving, UnitId = turn.UnitId });
+            A.CallTo(() => _networkServer.Broadcast(A<NotifyCombatTurnEnded>._)).MustHaveHappenedOnceExactly();
+        }
+
+        [Test]
+        public void EndBarrierCannotReuseDepartedAcknowledgment()
+        {
+            var turn = ThreePlayerTurn(NetworkCombatTurnStage.EndSynchronization);
+            turn.PlayersEndTurnInitialization.UnionWith([NetworkConstants.HostPlayerId, 1, 2]);
+            turn.PlayersEndTurnSynchronization.UnionWith([NetworkConstants.HostPlayerId, 99]);
+            var ready = FakeUtils.GetNetworkReceiverHandler<ClientCombatTurnEndSynchronized>(_networkServer);
+            ready(1, new ClientCombatTurnEndSynchronized { PlayerId = 1, UnitId = turn.UnitId });
+            Assert.That(turn.Stage, Is.EqualTo(NetworkCombatTurnStage.EndSynchronization));
+            ready(2, new ClientCombatTurnEndSynchronized { PlayerId = 2, UnitId = turn.UnitId });
+            Assert.That(turn.Stage, Is.EqualTo(NetworkCombatTurnStage.Ended));
+        }
+
+        [Test]
+        public void DisconnectBarrierCallbackCannotAdvanceReplacementTurn()
+        {
+            var turn = ThreePlayerTurn(NetworkCombatTurnStage.Ending);
+            Action queued = null;
+            A.CallTo(() => _combatInteractionService.PostTurnCheck(A<Action>._))
+                .Invokes((Action check) => queued = check);
+            _networkServer.OnPlayerDisconnected(2);
+            var next = _multiplayerHost.Game.Combat.Turn = new NetworkCombatTurn
+            {
+                Stage = turn.Stage, UnitId = turn.UnitId,
+                PlayersEndTurnInitialization = [NetworkConstants.HostPlayerId, 1]
+            };
+            Assert.That(queued, Is.Not.Null);
+            queued();
+            Assert.That(next.Stage, Is.EqualTo(NetworkCombatTurnStage.Ending));
+            A.CallTo(() => _combatInteractionService.GetUnitsInCombat()).MustNotHaveHappened();
+        }
+
+        [Test]
+        public void StartBarrierResumesAfterLastMissingPlayerLeaves()
+        {
+            var turn = ThreePlayerTurn(NetworkCombatTurnStage.StartSynchronization);
+            var combat = _multiplayerHost.Game.Combat;
+            combat.PlayersNextTurnInitialization[turn.UnitId] = [NetworkConstants.HostPlayerId, 1, 2];
+            combat.PlayersNextTurnSynchronization[turn.UnitId] = [NetworkConstants.HostPlayerId, 1];
+            _networkServer.OnPlayerDisconnected(2);
+            Assert.That(turn.Stage, Is.EqualTo(NetworkCombatTurnStage.Playing));
+            A.CallTo(() => _networkServer.Broadcast(A<NotifyCombatTurnStarted>._)).MustHaveHappenedOnceExactly();
+        }
+
         [SetUp]
         public void SetUp()
         {
@@ -91,6 +430,38 @@ namespace WOTRMultiplayer.UnitTests.Services
                 _valueGenerator,
                 _hashService,
                 _mapper);
+        }
+
+        [Test]
+        public void TurnSpeedRequiresCurrentSyncedSenderAndDeduplicatesRequests()
+        {
+            var turn = new NetworkCombatTurn { Stage = NetworkCombatTurnStage.Playing, Seed = 72, UnitId = "archer" };
+            var game = _multiplayerHost.Game = new NetworkGame(null)
+            {
+                LocalPlayerId = NetworkConstants.HostPlayerId, Stage = NetworkLobbyStage.Playing,
+                Combat = new NetworkCombat { Stage = NetworkCombatStage.Running, Turn = turn }
+            };
+            game.Players.Add(new NetworkPlayer(2) { LobbySyncStatus = NetworkLobbySyncStatus.Succeed });
+            game.Players.Add(new NetworkPlayer(3) { LobbySyncStatus = NetworkLobbySyncStatus.Succeed });
+            var receive = FakeUtils.GetNetworkReceiverHandler<NotifyTurnSpeedUp>(_networkServer);
+            var request = new NotifyTurnSpeedUp { UnitId = "archer", TurnSeed = 72 };
+            receive(99, request);
+            receive(2, new NotifyTurnSpeedUp { UnitId = "archer", TurnSeed = 71 });
+            receive(2, new NotifyTurnSpeedUp { UnitId = "mage", TurnSeed = 72 });
+            Assert.That(_multiplayerHost.IsTurnAccelerated, Is.False);
+            Parallel.Invoke(() => receive(2, request), () => receive(3, request), _multiplayerHost.RequestTurnSpeedUp);
+            Assert.That(_multiplayerHost.IsTurnAccelerated, Is.True);
+            A.CallTo(() => _networkServer.Broadcast(A<NotifyTurnSpeedUp>.That.Matches(m => m.Window == 0)))
+                .MustHaveHappenedOnceExactly();
+            _multiplayerHost.StopTurnSpeedUp();
+            receive(3, request);
+            Assert.That(_multiplayerHost.IsTurnAccelerated, Is.False);
+            _multiplayerHost.RequestTurnSpeedUp();
+            Assert.That(_multiplayerHost.IsTurnAccelerated, Is.True);
+            A.CallTo(() => _networkServer.Broadcast(A<NotifyTurnSpeedUp>.That.Matches(m => m.Window == 1)))
+                .MustHaveHappenedOnceExactly();
+            game.Combat = null;
+            Assert.That(_multiplayerHost.IsTurnAccelerated, Is.False);
         }
 
         [Test]

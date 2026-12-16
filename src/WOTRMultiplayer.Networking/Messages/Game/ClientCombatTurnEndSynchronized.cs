@@ -14,5 +14,7 @@ namespace WOTRMultiplayer.Networking.Messages.Game
         [ProtoMember(2)]
         [LogMe]
         public long PlayerId { get; set; }
+        [ProtoMember(3)]
+        public string TurnStamp { get; set; }
     }
 }

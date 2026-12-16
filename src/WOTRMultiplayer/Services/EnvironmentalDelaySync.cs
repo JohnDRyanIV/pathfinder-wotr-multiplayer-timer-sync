@@ -40,7 +40,7 @@ namespace WOTRMultiplayer.Services
         private readonly ConditionalWeakTable<object, SeededContext> _casts = new();
         private readonly Dictionary<string, long> _castCounts = new();
 
-        public void RegisterTeslaCast(object context, string evaluator, string spell)
+        public void RegisterEnvironmentalCast(object context, string evaluator, string spell)
         {
             lock (_timers)
             {
@@ -49,13 +49,13 @@ namespace WOTRMultiplayer.Services
 
                 _castCounts.TryGetValue(evaluator, out var previous);
                 var sequence = _castCounts[evaluator] = previous + 1;
-                var id = FormattableString.Invariant($"TeslaCast:{areaInstance}:{areaSeed}:{evaluator}:{spell}:{sequence}");
+                var id = FormattableString.Invariant($"EnvironmentalCast:{areaInstance}:{areaSeed}:{evaluator}:{spell}:{sequence}");
                 _casts.Add(context, new SeededContext { Id = id, Lifetime = IdentifierLifetime.Area });
-                _trace?.LogInformation("Tesla cast registered {CastId}", id);
+                _trace?.LogInformation("Environmental cast registered {CastId}", id);
             }
         }
 
-        public SeededContext GetTeslaCast(object context)
+        public SeededContext GetEnvironmentalCast(object context)
             => context != null && _casts.TryGetValue(context, out var cast) ? cast : null;
 
         // SelectTrackToStart is synchronous. Each gate draws once per activation

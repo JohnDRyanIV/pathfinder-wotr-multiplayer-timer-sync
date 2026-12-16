@@ -25,11 +25,15 @@ namespace WOTRMultiplayer.Abstractions.GameInteraction
 
         void UpdateUnits(List<NetworkUnit> networkUnits, bool updatePosition);
 
-        Task<bool> UpdateUnitsAsync(List<NetworkUnit> networkUnits, bool updatePosition);
+        Task<bool> UpdateUnitsAsync(List<NetworkUnit> networkUnits, bool updatePosition, System.Func<bool> stillCurrent = null);
 
-        void StartTurnBasedCombatTurn(string unitId, Action onInvalidUnit = null);
+        void StartTurnBasedCombatTurn(string unitId, Action onInvalidUnit = null, Func<bool> isCurrent = null, bool restoreMembership = false);
 
-        void EndCombatTurn(string unitId);
+        bool ReplayExitRound(WOTRMultiplayer.Networking.Messages.Contracts.MechanicalEvent action, int seed);
+
+        void PostTurnCheck(Action check);
+
+        void EndCombatTurn(string unitId, Func<bool> isCurrent = null);
 
         bool IsCombatTurnFinished();
 
@@ -59,11 +63,13 @@ namespace WOTRMultiplayer.Abstractions.GameInteraction
 
         Task<List<string>> EnsureUnitsInCombatAsync(List<string> units);
 
-        void AddUnitsToCombat(List<string> units);
+        void AddUnitsToCombat(List<string> units, Func<bool> isCurrent);
 
         bool KillUnit(NetworkPlayer player, string unitId);
 
         bool IsRiderActive();
+
+        bool IsEndingRiderActive(string unitId);
 
         void MoveUnit(NetworkUnitMoveTo unitMoveTo);
 
@@ -87,7 +93,7 @@ namespace WOTRMultiplayer.Abstractions.GameInteraction
 
         void SetTacticalCombatAcceleration(bool isAccelerated);
 
-        Task KillUnitAndResetTurnAsync(NetworkPlayer networkPlayer, string unitId);
+        Task KillUnitAndResetTurnAsync(NetworkPlayer networkPlayer, string unitId, Func<bool> beginReset);
 
         bool IsActiveArmyCombatUnitBusy();
 

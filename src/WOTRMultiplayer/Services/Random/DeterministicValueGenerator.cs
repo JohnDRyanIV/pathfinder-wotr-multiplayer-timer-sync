@@ -60,8 +60,13 @@ namespace WOTRMultiplayer.Services.Random
             var actualSeed = _hashService.Murmur3(identifier);
             var generator = GetSeededGenerator(lifetime, actualSeed);
 
-            var spin = generator.Random.NextDouble();
-            var height = generator.Random.NextDouble();
+            return SampleUnitSphere(generator.Random);
+        }
+
+        internal static NetworkVector3 SampleUnitSphere(System.Random random)
+        {
+            var spin = random.NextDouble();
+            var height = random.NextDouble();
 
             var theta = 2.0 * Math.PI * spin;
             var phi = Math.Acos(2.0 * height - 1.0);

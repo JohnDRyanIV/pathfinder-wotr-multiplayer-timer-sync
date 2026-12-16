@@ -36,6 +36,15 @@ namespace WOTRMultiplayer.Networking.Messages.Contracts
         [ProtoMember(9)]
         public NetworkUnitPartTacticalCombat UnitPartTacticalCombat { get; set; }
 
+        [ProtoMember(10)]
+        public string PitFloorId { get; set; }
+
+        [ProtoMember(11)]
+        public int PitFloorTicks { get; set; }
+
+        [ProtoMember(12)]
+        public float PitFloorSeconds { get; set; }
+
         public override string ToString()
         {
             return Id?.ToString();

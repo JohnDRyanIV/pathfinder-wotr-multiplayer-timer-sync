@@ -8,6 +8,9 @@ namespace WOTRMultiplayer.Networking.Messages.Game
     [MessageType((int)MessageTypes.Game.NotifyUnitMovedTo)]
     public class NotifyUnitMovedTo : IForwardableMessage
     {
+        [ProtoMember(2)]
+        public ExitCommandTime Timing { get; set; }
+
         [ProtoMember(1)]
         [LogMe]
         public NetworkUnitMoveTo Movement { get; set; }

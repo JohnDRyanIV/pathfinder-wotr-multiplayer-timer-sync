@@ -10,5 +10,8 @@ namespace WOTRMultiplayer.Networking.Messages.Contracts
 
         [ProtoMember(2)]
         public int Rounds { get; set; }
+
+        [ProtoMember(3)]
+        public long? AgeTicks { get; set; }
     }
 }

@@ -18,5 +18,8 @@ namespace WOTRMultiplayer.Networking.Messages.Contracts
         [ProtoMember(3)]
         [LogMe]
         public bool NotSurprised { get; set; }
+
+        [ProtoMember(4)]
+        public int? OpportunityCount { get; set; }
     }
 }

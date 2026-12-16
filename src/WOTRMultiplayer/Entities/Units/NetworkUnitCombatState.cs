@@ -9,5 +9,7 @@ namespace WOTRMultiplayer.Entities.Units
         public List<NetworkUnitEngagement> EngagedBy { get; set; } = [];
 
         public bool NotSurprised { get; set; }
+
+        public int? OpportunityCount { get; set; }
     }
 }

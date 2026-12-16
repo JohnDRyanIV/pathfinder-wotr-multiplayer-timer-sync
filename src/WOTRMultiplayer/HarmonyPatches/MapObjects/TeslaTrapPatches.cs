@@ -4,6 +4,7 @@ using System.Linq;
 using System.Reflection.Emit;
 using HarmonyLib;
 using Kingmaker.Controllers;
+using WOTRMultiplayer.HarmonyPatches.GameInstance;
 using Kingmaker.Designers.EventConditionActionSystem.Actions;
 using Kingmaker.RuleSystem.Rules.Abilities;
 using Kingmaker.UnitLogic.Abilities;
@@ -70,9 +71,13 @@ namespace WOTRMultiplayer.HarmonyPatches.MapObjects
 
         private static void RegisterCast(RuleCastSpell cast, TrapCastSpell action)
         {
-            if (action.TargetPoint is UnitPosition { Unit: RandomPartyUnit unit } && IsTeslaTarget(unit.name)
-                && Main.Multiplayer.IsActive && !CutsceneController.Skipping && cast.Context != null)
-                Main.Multiplayer.RegisterTeslaCast(cast.Context, unit.name, action.Spell.AssetGuid.ToString());
+            if (!Main.Multiplayer.IsActive || CutsceneController.Skipping || cast.Context == null)
+                return;
+
+            var id = action.TargetPoint is UnitPosition { Unit: RandomPartyUnit unit } && IsTeslaTarget(unit.name)
+                ? unit.name : CutscenePatches.TrapActionId(action);
+            if (id != null)
+                Main.Multiplayer.RegisterEnvironmentalCast(cast.Context, id, action.Spell.AssetGuid.ToString());
         }
 
         internal static T[] OrderCandidates<T>(IEnumerable<T> candidates, Func<T, string> id)
@@ -80,10 +85,14 @@ namespace WOTRMultiplayer.HarmonyPatches.MapObjects
 
         private static UnitEntityData SelectTarget(IList<UnitEntityData> candidates, RandomPartyUnit evaluator)
         {
-            if (!IsTeslaTarget(evaluator.name) || !Main.Multiplayer.IsActive || CutsceneController.Skipping)
+            if (!Main.Multiplayer.IsActive || CutsceneController.Skipping)
                 return candidates.Random();
 
-            var choice = Main.Multiplayer.SelectEnvironmentalTrack("TeslaAim:" + evaluator.name, candidates.Count);
+            var id = IsTeslaTarget(evaluator.name) ? "TeslaAim:" + evaluator.name : CutscenePatches.TrapActionId(evaluator);
+            if (id == null)
+                return candidates.Random();
+
+            var choice = Main.Multiplayer.SelectEnvironmentalTrack(id, candidates.Count);
             if (!choice.HasValue)
                 return candidates.Random();
 
@@ -93,8 +102,8 @@ namespace WOTRMultiplayer.HarmonyPatches.MapObjects
             {
                 var point = target.Position;
                 Main.GetLogger<TeslaTrapPatches>().LogInformation(
-                    "Tesla aim {Evaluator} activation {Sequence} candidates {Candidates} target {UnitId} position ({X},{Y},{Z})",
-                    evaluator.name, choice.Value.Sequence, string.Join(",", ordered.Select(u => u.UniqueId)),
+                    "Trap aim {Evaluator} activation {Sequence} candidates {Candidates} target {UnitId} position ({X},{Y},{Z})",
+                    id, choice.Value.Sequence, string.Join(",", ordered.Select(u => u.UniqueId)),
                     target.UniqueId, point.x, point.y, point.z);
             }
             return target;

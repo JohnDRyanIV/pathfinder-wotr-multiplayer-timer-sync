@@ -1,0 +1,4 @@
+interface:
+  display_name: "WotR Desync Investigation"
+  short_description: "Compare paired WotR traces and verify the first divergence"
+  default_prompt: "Use $wotr-desync to investigate paired multiplayer logs and identify the earliest supported discrepancy."

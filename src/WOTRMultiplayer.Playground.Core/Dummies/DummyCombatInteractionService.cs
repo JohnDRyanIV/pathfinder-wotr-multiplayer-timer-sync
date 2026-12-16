@@ -21,7 +21,11 @@ namespace WOTRMultiplayer.Playground.Core.Dummies
         {
         }
 
-        public void EndCombatTurn(string unitId)
+        public bool ReplayExitRound(WOTRMultiplayer.Networking.Messages.Contracts.MechanicalEvent action, int seed) => false;
+
+        public void PostTurnCheck(Action check) => check();
+
+        public void EndCombatTurn(string unitId, Func<bool> isCurrent = null)
         {
         }
 
@@ -82,6 +86,8 @@ namespace WOTRMultiplayer.Playground.Core.Dummies
             return Task.FromResult(false);
         }
 
+        public bool IsEndingRiderActive(string unitId) => IsRiderActive();
+
         public bool IsRiderActive()
         {
             return false;
@@ -120,7 +126,7 @@ namespace WOTRMultiplayer.Playground.Core.Dummies
         {
         }
 
-        public Task<bool> UpdateUnitsAsync(List<NetworkUnit> networkUnits, bool updatePosition)
+        public Task<bool> UpdateUnitsAsync(List<NetworkUnit> networkUnits, bool updatePosition, System.Func<bool> stillCurrent = null)
         {
             return Task.FromResult(false);
         }
@@ -138,7 +144,7 @@ namespace WOTRMultiplayer.Playground.Core.Dummies
         {
         }
 
-        public void AddUnitsToCombat(List<string> units)
+        public void AddUnitsToCombat(List<string> units, Func<bool> isCurrent)
         {
         }
 
@@ -164,7 +170,7 @@ namespace WOTRMultiplayer.Playground.Core.Dummies
             return false;
         }
 
-        public void StartTurnBasedCombatTurn(string unitId, Action onInvalidUnit = null)
+        public void StartTurnBasedCombatTurn(string unitId, Action onInvalidUnit = null, Func<bool> isCurrent = null, bool restoreMembership = false)
         {
         }
 
@@ -187,7 +193,7 @@ namespace WOTRMultiplayer.Playground.Core.Dummies
         {
         }
 
-        public Task KillUnitAndResetTurnAsync(NetworkPlayer networkPlayer, string unitId)
+        public Task KillUnitAndResetTurnAsync(NetworkPlayer networkPlayer, string unitId, Func<bool> beginReset)
         {
             return Task.CompletedTask;
         }

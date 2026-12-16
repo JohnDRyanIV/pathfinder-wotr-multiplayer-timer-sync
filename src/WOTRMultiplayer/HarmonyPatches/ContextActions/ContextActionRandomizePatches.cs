@@ -8,6 +8,7 @@ using Kingmaker.ElementsSystem;
 using Kingmaker.UnitLogic.Mechanics.Actions;
 using Kingmaker.Utility;
 using Microsoft.Extensions.Logging;
+using WOTRMultiplayer.Services.Random;
 
 namespace WOTRMultiplayer.HarmonyPatches.ContextActions
 {
@@ -85,6 +86,16 @@ namespace WOTRMultiplayer.HarmonyPatches.ContextActions
             return matcher.Instructions();
         }
 
+        // OnRound sets a separate mechanics target for each unit. The ability's
+        // main target may be empty or shared across the entire aura.
+        private static string GetActionTarget(ContextActionRandomize action) =>
+            OpeningAreaEffect.Current != null
+                ? action.Target?.Unit?.UniqueId
+                : action.AbilityContext?.MainTarget?.Unit?.UniqueId;
+
+        internal static string ActionIdentifier(string unitId, string targetId, string abilityName, int attackNumber, SeededContext seed) =>
+            $"{nameof(ContextActionRandomize)}.{nameof(ContextActionRandomize.ActionWrapper)}:{nameof(RollRandomAction)}:{unitId}:{targetId}:{abilityName}:{attackNumber}_{seed.Id}";
+
         private static ContextActionRandomize.ActionWrapper RollRandomAction(IList<ContextActionRandomize.ActionWrapper> actions, ContextActionRandomize contextActionRandomize)
         {
             if (!Main.Multiplayer.IsActive || actions == null || actions.Count == 0)
@@ -94,12 +105,12 @@ namespace WOTRMultiplayer.HarmonyPatches.ContextActions
 
             try
             {
-                var seededContext = Main.Multiplayer.GetSeededContext();
+                var seededContext = OpeningAreaEffect.Current ?? Main.Multiplayer.GetSeededContext();
                 var unitId = contextActionRandomize.AbilityContext?.MaybeOwner?.UniqueId;
-                var targetId = contextActionRandomize.AbilityContext?.MainTarget?.Unit?.UniqueId;
+                var targetId = GetActionTarget(contextActionRandomize);
                 var abilityName = contextActionRandomize.AbilityContext?.NameForAcronym;
                 var attackNumber = contextActionRandomize.AbilityContext?.AttackRoll?.RuleAttackWithWeapon?.AttackNumber ?? -1;
-                var identifier = $"{nameof(ContextActionRandomize)}.{nameof(ContextActionRandomize.ActionWrapper)}:{nameof(RollRandomAction)}:{unitId}:{targetId}:{abilityName}:{attackNumber}_{seededContext.Id}";
+                var identifier = ActionIdentifier(unitId, targetId, abilityName, attackNumber, seededContext);
                 var index = Main.Multiplayer.ValueGenerator.Range(seededContext.Lifetime, identifier, 0, actions.Count);
                 var action = actions[index];
                 var actionsToRun = string.Join(",", action?.Action?.Actions?.Select(x => x.ToString()));
@@ -122,9 +133,9 @@ namespace WOTRMultiplayer.HarmonyPatches.ContextActions
 
             try
             {
-                var seededContext = Main.Multiplayer.GetSeededContext();
+                var seededContext = OpeningAreaEffect.Current ?? Main.Multiplayer.GetSeededContext();
                 var unitId = contextActionRandomize.AbilityContext?.MaybeOwner?.UniqueId ?? contextActionRandomize.Context?.MaybeCaster?.UniqueId;
-                var targetId = contextActionRandomize.AbilityContext?.MainTarget?.Unit?.UniqueId;
+                var targetId = GetActionTarget(contextActionRandomize);
                 var abilityName = contextActionRandomize.AbilityContext?.NameForAcronym;
                 var attackNumber = contextActionRandomize.AbilityContext?.AttackRoll?.RuleAttackWithWeapon?.AttackNumber ?? -1;
                 var identifier = $"{nameof(ContextActionRandomize)}:{nameof(RollRandomWeightedActionIndex)}:{minInclusive}:{maxExclusive}:{unitId}:{targetId}:{abilityName}:{attackNumber}_{seededContext.Id}";

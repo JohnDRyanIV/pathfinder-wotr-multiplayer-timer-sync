@@ -10,5 +10,8 @@ namespace WOTRMultiplayer.Networking.Messages.Game
         [ProtoMember(1)]
         [LogMe]
         public string UnitId { get; set; }
+
+        [ProtoMember(2)]
+        public string MechanicalStamp { get; set; }
     }
 }

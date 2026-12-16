@@ -2,6 +2,7 @@
 setlocal
 set "WOTR_TEST_ROOT=%~dp0bin\live"
 set "WOTR_TRACE_DELAYS=1"
+if /I "%~1"=="--aoo" set "WOTR_TRACE_AOO=1"
 set "WOTR_CHECK_ONLY="
 if /I "%~1"=="--check" set "WOTR_CHECK_ONLY=1"
 powershell.exe -NoProfile -Command ^
@@ -31,5 +32,5 @@ if errorlevel 1 (
     if not defined WOTR_CHECK_ONLY pause
     exit /b 1
 )
-if not defined WOTR_CHECK_ONLY timeout /t 4 /nobreak >nul
+if not defined WOTR_CHECK_ONLY powershell.exe -NoProfile -File "%~dp0tools\Place-TestWindows.ps1"
 exit /b 0

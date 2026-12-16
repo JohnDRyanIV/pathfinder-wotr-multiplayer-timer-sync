@@ -299,8 +299,8 @@ namespace WOTRMultiplayer.Abstractions
 
         (int Index, long Sequence)? SelectEnvironmentalTrack(string id, int count);
 
-        void RegisterTeslaCast(object context, string evaluator, string spell);
-        SeededContext GetTeslaCast(object context);
+        void RegisterEnvironmentalCast(object context, string evaluator, string spell);
+        SeededContext GetEnvironmentalCast(object context);
 
         bool TickEnvironmentalDelay(string id, object run, bool locallyFinished, double timePastMaximum, bool starting);
 
@@ -397,6 +397,14 @@ namespace WOTRMultiplayer.Abstractions
         bool HasControlOverFeature(NetworkPlayerControlledFeature feature);
 
         void OnTacticalCombatRetreat();
+
+        bool IsTurnAccelerated { get; }
+
+        NetworkCombatTurn AttackTurn { get; }
+
+        void RequestTurnSpeedUp();
+
+        void StopTurnSpeedUp();
 
         void OnTacticalCombatAccelerationChanged(bool isAccelerated);
 

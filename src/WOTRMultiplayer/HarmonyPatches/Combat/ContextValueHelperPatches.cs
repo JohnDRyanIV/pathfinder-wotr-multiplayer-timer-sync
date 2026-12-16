@@ -7,6 +7,8 @@ using Kingmaker.RuleSystem.Rules;
 using Kingmaker.UnitLogic.Mechanics;
 using Microsoft.Extensions.Logging;
 using WOTRMultiplayer.Extensions;
+using WOTRMultiplayer.Abstractions;
+using WOTRMultiplayer.Services.Random;
 
 namespace WOTRMultiplayer.HarmonyPatches.Combat
 {
@@ -37,6 +39,14 @@ namespace WOTRMultiplayer.HarmonyPatches.Combat
             return matcher.Instructions();
         }
 
+        // Reuse the same synchronous opening event as its saving throws. Outside
+        // that scope even area-lifetime rolls retain the original stream.
+        internal static SeededContext RollContext(IMultiplayer multiplayer, bool openingEffects)
+        {
+            var opening = openingEffects ? OpeningAreaEffect.Current : null;
+            return opening ?? multiplayer.GetSeededContext();
+        }
+
         private static int RollDice(MechanicsContext context, RuleRollDice ruleRollDice)
         {
             if (!Main.Multiplayer.IsActive
@@ -51,7 +61,9 @@ namespace WOTRMultiplayer.HarmonyPatches.Combat
             var targetUnitId = context?.MainTarget?.Unit?.UniqueId;
             try
             {
-                var seededContext = Main.Multiplayer.GetSeededContext();
+                var seededContext = RollContext(Main.Multiplayer,
+                    Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_OPENING_EFFECTS") == "1"
+                    && context.SourceAbility == null && context.SourceItem == null);
                 var abilityName = context.SourceAbility?.NameForAcronym;
                 var itemName = context.SourceItem?.NameForAcronym;
                 var identifier = $"{nameof(ContextValueHelper)}:{nameof(RollDice)}:{context.NameForAcronym}:{unitId}:{targetUnitId}:{context.SourceAbility?.AssetGuid.ToString()}:{abilityName}:{itemName}:{ruleRollDice.DiceFormula.Rolls}:{ruleRollDice.DiceFormula.Dice}_{seededContext.Id}";

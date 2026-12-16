@@ -258,7 +258,8 @@ namespace WOTRMultiplayer.Services
                 return false;
             }
 
-            switch (Game.Combat.Stage)
+            var combat = Game.Combat;
+            switch (combat.Stage)
             {
                 case NetworkCombatStage.Initiating:
                     if (!Game.Combat.IsInitiated)
@@ -293,6 +294,9 @@ namespace WOTRMultiplayer.Services
                 case NetworkCombatStage.Finalizing:
                     return false;
                 case NetworkCombatStage.Running:
+                    // Called only by UnitCombatPrepareController.Tick's prefix.
+                    // Both controllers run synchronously on the game thread.
+                    combat.PreparationAdmitted = true;
                     return true;
                 default:
                     return false;
@@ -301,11 +305,24 @@ namespace WOTRMultiplayer.Services
 
         public bool CanContinueCombat()
         {
-            if (Game.Combat == null || Game.Combat.Stage != NetworkCombatStage.Running)
+            var combat = Game.Combat;
+            if (combat == null || combat.Stage != NetworkCombatStage.Running)
             {
                 return false;
             }
 
+            if (!combat.PreparationAdmitted && combat.Turn == null &&
+                Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_PREPARE") == "1")
+            {
+                if (combat.PreparationWait == null)
+                {
+                    combat.PreparationWait = System.Diagnostics.Stopwatch.StartNew();
+                    Logger.LogInformation("Waiting for first native initiative pass. Combat={Seed}", combat.Seed);
+                }
+                if (combat.PreparationWait.ElapsedMilliseconds < 1000) return false;
+                Logger.LogWarning("Initiative wait timed out. Restoring normal combat selection");
+                combat.PreparationAdmitted = true;
+            }
             return true;
         }
 
@@ -392,19 +409,31 @@ namespace WOTRMultiplayer.Services
 
         public bool OnAreaEffectTriggered(NetworkAreaEffect areaEffect)
         {
-            if (Game.Combat == null)
+            lock (ActionLock)
             {
+                var combat = Game.Combat;
+                if (combat == null)
+                    return true;
+
+                if (!combat.TriggeredAreaEffects.TryGetValue(areaEffect, out var trigger))
+                {
+                    // A faster client can already be awaiting the host snapshot.
+                    // Authorized replay enters through the one-shot permit instead.
+                    if (areaEffect.RoundAction != null && combat.Stage == NetworkCombatStage.Running &&
+                        (combat.Turn == null || combat.Turn is { Stage: NetworkCombatTurnStage.Initialization, Seed: null }))
+                    {
+                        Logger.LogDebug("Suppressed local area round pending host boundary. Effect={Effect}", areaEffect.Id);
+                        return false;
+                    }
+                    return combat.Turn != null;
+                }
+
+                combat.TriggeredAreaEffects.Remove(trigger);
+                areaEffect.OpeningSeedId = trigger.OpeningSeedId;
+                Logger.LogDebug("Area effect allowed by host. Id={Id}, Name={Name}, OpeningSeed={OpeningSeed}",
+                    areaEffect.Id, areaEffect.Name, areaEffect.OpeningSeedId);
                 return true;
             }
-
-            if (Game.Combat.TriggeredAreaEffects.Remove(areaEffect))
-            {
-                Logger.LogWarning("Area effect trigger has been allowed by host. Id={Id}, Name={Name}", areaEffect.Id, areaEffect.Name);
-                return true;
-            }
-
-            var canTrigger = Game.Combat.Turn != null;
-            return canTrigger;
         }
 
         public bool OnGlobalMapSelectLocation(NetworkGlobalMapLocation globalMapLocation)
@@ -525,11 +554,13 @@ namespace WOTRMultiplayer.Services
         {
             var message = new ClientCombatTurnStarted
             {
+                MechanicalStamp = Game.Combat.Events.Stamp(Game),
                 UnitId = Game.Combat.Turn.UnitId,
                 Round = Game.Combat.Round
             };
 
             Send(message);
+            if (ExitRoundsEnabled) ScheduleExitRounds();
         }
 
         protected override bool OnToggleOffPause(out bool showReason)
@@ -630,8 +661,10 @@ namespace WOTRMultiplayer.Services
                .On<NotifyCombatTurnStartSynchronizationRequired>(OnNotifyCombatTurnStartSynchronizationRequired)
                .On<NotifyCombatTurnEndSynchronizationRequired>(OnNotifyCombatTurnEndSynchronizationRequired)
                .On<NotifyCombatTurnStarted>(OnNotifyCombatTurnStarted)
+               .On<NotifyFullAttackDecision>(OnFullAttackDecision)
                .On<NotifyAIActionSelected>(OnNotifyAIActionExecuted)
                .On<NotifyCombatLocalTurnEnded>(OnNotifyCombatLocalTurnEnded)
+               .On<NotifyCombatExitRounds>(OnExitRounds)
                .On<NotifyCombatTurnEnded>(OnNotifyCombatTurnEnded)
 
                // global map & crusade combat
@@ -1029,34 +1062,58 @@ namespace WOTRMultiplayer.Services
 
         private async void OnNotifyCombatTurnEndSynchronizationRequired(long receivedFrom, NotifyCombatTurnEndSynchronizationRequired message)
         {
-            await WaitWhileTrue(() => !CombatInteraction.IsCombatTurnFinished(), "Waiting for an active turn to end before proceeding with synchronization");
+            Func<bool> current;
+            lock (ActionLock)
+            {
+                if (Game?.Combat?.Turn is not { Stage: NetworkCombatTurnStage.Ending } turn ||
+                    receivedFrom != NetworkConstants.HostPlayerId || !turn.MatchesEndStamp(message.TurnStamp))
+                    return;
+                var sameTurn = CaptureCombatGuard();
+                current = () => sameTurn() && turn.Stage == NetworkCombatTurnStage.Ending;
+            }
+            await WaitWhileTrue(() => current() && !CombatInteraction.IsCombatTurnFinished(), "Waiting for an active turn to end before proceeding with synchronization");
+            if (!current())
+                return;
 
             var units = Mapper.Map<List<NetworkUnit>>(message.Units);
-            var isSynced = await CombatInteraction.UpdateUnitsAsync(units, updatePosition: true);
-            if (!isSynced)
+            var isSynced = await CombatInteraction.UpdateUnitsAsync(units, updatePosition: true, stillCurrent: current);
+            lock (ActionLock)
             {
-                // TODO: some kind of recovery?
-                Logger.LogError("Failed to synchronize turn end. UnitId={UnitId}", Game.Combat.Turn.UnitId);
+                if (!current())
+                    return;
+                if (!isSynced)
+                    Logger.LogError("Failed to synchronize turn end. UnitId={UnitId}", Game.Combat.Turn.UnitId);
+                Send(new ClientCombatTurnEndSynchronized { TurnStamp = message.TurnStamp, UnitId = Game.Combat.Turn.UnitId, PlayerId = Game.LocalPlayerId });
             }
-
-            var confirmationMessage = new ClientCombatTurnEndSynchronized { UnitId = Game.Combat.Turn.UnitId, PlayerId = Game.LocalPlayerId };
-            Send(confirmationMessage);
         }
 
         private void OnNotifyCombatTurnEnded(long receivedFrom, NotifyCombatTurnEnded message)
         {
-            SetCombatTurnStage(NetworkCombatTurnStage.Ended);
+            lock (ActionLock)
+            {
+                if (receivedFrom == NetworkConstants.HostPlayerId &&
+                    Game?.Combat?.Turn is { Stage: NetworkCombatTurnStage.Ending } turn &&
+                    turn.MatchesEndStamp(message.TurnStamp))
+                    SetCombatTurnStage(NetworkCombatTurnStage.Ended);
+            }
         }
 
         private async void OnNotifyCombatLocalTurnEnded(long receivedFrom, NotifyCombatLocalTurnEnded message)
         {
-            if (Game.Combat.Turn.IsAI)
+            Func<bool> current;
+            lock (ActionLock)
             {
-                return;
+                if (Game?.Combat?.Turn is not { IsAI: false, Stage: NetworkCombatTurnStage.Playing } turn ||
+                    !turn.MatchesEndStamp(message.TurnStamp) ||
+                    !string.Equals(turn.UnitId, message.UnitId, StringComparison.OrdinalIgnoreCase))
+                    return;
+                var sameTurn = CaptureCombatGuard();
+                current = () => sameTurn() && turn.Stage == NetworkCombatTurnStage.Playing;
             }
 
-            await WaitForTurnToBeCompletedAsync();
-            CombatInteraction.EndCombatTurn(message.UnitId);
+            await WaitForTurnToBeCompletedAsync(current);
+            if (current())
+                CombatInteraction.EndCombatTurn(message.UnitId, current);
         }
 
         private async void OnNotifyAIActionExecuted(long receivedFrom, NotifyAIActionSelected message)
@@ -1555,16 +1612,31 @@ namespace WOTRMultiplayer.Services
 
         private void OnNotifyInvalidCombatTurnStarted(long playerId, NotifyInvalidCombatTurnStarted message)
         {
+            NetworkCombat combat;
+            bool confirmedReinforcement;
+            lock (ActionLock)
+            {
+                combat = Game?.Combat;
+                var turn = combat?.Turn;
+                if (turn == null || turn.Stage != NetworkCombatTurnStage.Initialization || turn.Seed.HasValue ||
+                    (message.MechanicalStamp != null && (playerId != NetworkConstants.HostPlayerId ||
+                        message.MechanicalStamp != combat.Events.Stamp(Game))) ||
+                    string.Equals(turn.UnitId, message.UnitId, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                confirmedReinforcement = combat.ConfirmedMidCombatUnits.Contains(message.UnitId);
+                ResetCombatTurn();
+            }
             PlayerNotification.AddCombatText(WellKnownKeys.GameNotifications.Combat.Turn.ClientOrderDesync.Key, CombatTextSeverity.Debug, new UnitLogParameter(message.UnitId));
-            ResetCombatTurn();
             CombatInteraction.StartTurnBasedCombatTurn(message.UnitId, () =>
             {
                 var invalidTurnMessage = new ClientInvalidUnitTurnStartRequested
                 {
+                    MechanicalStamp = message.MechanicalStamp,
                     UnitId = message.UnitId
                 };
                 Send(invalidTurnMessage);
-            });
+            }, () => Game?.Combat == combat && combat.Turn == null, restoreMembership: confirmedReinforcement);
         }
 
         private void OnNotifyRestStarted(long playerId, NotifyRestStarted started)
@@ -1613,17 +1685,112 @@ namespace WOTRMultiplayer.Services
             GameInteraction.ApplyStealthPerceptionCheck(check);
         }
 
+        private void OnExitRounds(long from, NotifyCombatExitRounds message)
+        {
+            if (!ExitRoundsEnabled || from != NetworkConstants.HostPlayerId || string.IsNullOrEmpty(message.Receipt))
+                return;
+            lock (ActionLock)
+            {
+                if (Game?.Combat is not { Stage: NetworkCombatStage.Running } combat ||
+                    !combat.Events.IsNextExit(Game, message.Batch) || combat.Events.PendingExit != null)
+                    return;
+                if (Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_COMPLETION") == "1")
+                {
+                    if (message.Batch.Events.Count > 4096 || combat.Events.ExitGate != null) return;
+                    var gate = combat.Events.ExitGate = new ExitCompletion(Game, () => Game, message.Receipt, message.Batch.Events.Count);
+                    _ = ExpireExitGate(combat, gate);
+                }
+                combat.Events.PendingExit = message;
+                ScheduleExitRounds();
+            }
+        }
+
+        private async Task ExpireExitGate(NetworkCombat combat, ExitCompletion gate)
+        {
+            await Task.Delay(5000).ConfigureAwait(false);
+            lock (ActionLock)
+            {
+                if (Game?.Combat != combat || combat.Events.ExitGate != gate) return;
+                Logger.LogWarning("Exit did not finish. Reload shared state. {Details}", gate.Diagnostic);
+                gate.Fail("timeout");
+            }
+        }
+
+        // A grant can arrive while the previous local turn is still ending.
+        // Revisit it on initialization, without advancing or inventing a turn.
+        private void ScheduleExitRounds()
+        {
+            lock (ActionLock)
+            {
+                if (Game?.Combat is not { Turn: { Stage: NetworkCombatTurnStage.Initialization, Seed: null } turn } combat ||
+                    combat.Events.ExitScheduled || combat.Events.PendingExit is not { } message)
+                    return;
+                // Bind to one turn object even if the queued callback becomes stale.
+                combat.Events.ExitScheduled = true;
+                var gate = combat.Events.ExitGate;
+                gate?.Queued();
+                var game = Game;
+                var current = CaptureCombatGuard();
+                CombatInteraction.PostTurnCheck(() =>
+                {
+                    lock (ActionLock)
+                    {
+                        if (!current() || combat.Stage != NetworkCombatStage.Running ||
+                            combat.Events.PendingExit != message || !combat.Events.IsNextExit(game, message.Batch))
+                            return;
+                        combat.Events.PendingExit = null;
+                        bool complete = false;
+                        try
+                        {
+                            if (!combat.Events.Accept(game, message.Batch, Logger, out var events)) return;
+                            int id = 0;
+                            foreach (var action in events)
+                            {
+                                id++;
+                                if (Game != game || game.Combat != combat || combat.Turn != turn ||
+                                    turn.Stage != NetworkCombatTurnStage.Initialization || turn.Seed.HasValue ||
+                                    gate?.Begin(id) == false || !CombatInteraction.ReplayExitRound(action, combat.Seed) ||
+                                    gate?.Executed(id) == false)
+                                    return;
+                            }
+                            complete = events.Count == message.Batch.Events.Count && gate?.Replayed() != false;
+                            if (complete && gate != null) combat.Events.ExitReceipt = message.Receipt;
+                        }
+                        catch (Exception ex) { Logger.LogError(ex, "Exit round failed"); }
+                        finally
+                        {
+                            if (!complete) gate?.Fail("incomplete replay");
+                            if (Game == game)
+                                Send(new ClientCombatExitRoundsProcessed { Receipt = message.Receipt, Completed = complete });
+                        }
+                    }
+                });
+            }
+        }
+
         private async void OnNotifyCombatTurnStartSynchronizationRequired(long playerId, NotifyCombatTurnStartSynchronizationRequired message)
         {
             try
             {
-                await WaitWhileTrue(() => Game.Combat?.Turn == null, "Turn has not been initialized yet");
-                await UpdateCombatStateAsync(message.CombatState, message.TriggeredAreaEffects, isFullUpdate: false);
+                if (playerId != NetworkConstants.HostPlayerId)
+                    return;
+                if (message.Mechanics == null)
+                    await WaitWhileTrue(() => Game.Combat?.Turn == null, "Turn has not been initialized yet");
+                var turn = Game?.Combat?.Turn;
+                if (turn == null || !await UpdateCombatStateAsync(message.CombatState, message.TriggeredAreaEffects, isFullUpdate: false, message.Mechanics))
+                    return;
 
-                ValueGenerator.ResetSeededGenerators(Random.IdentifierLifetime.CombatTurn);
-
-                var confirmationMessage = new ClientCombatTurnStartSynchronized { UnitId = Game.Combat.Turn.UnitId };
-                Send(confirmationMessage);
+                lock (ActionLock)
+                {
+                    if (Game?.Combat?.Turn != turn || turn.Stage != NetworkCombatTurnStage.Initialization || turn.Seed.HasValue)
+                        return;
+                    ValueGenerator.ResetSeededGenerators(Random.IdentifierLifetime.CombatTurn);
+                    turn.SnapshotStamp = Game.Combat.Events.Stamp(Game);
+                    Send(new ClientCombatTurnStartSynchronized
+                    {
+                        UnitId = turn.UnitId, MechanicalStamp = turn.SnapshotStamp
+                    });
+                }
             }
             catch (Exception ex)
             {
@@ -1632,52 +1799,89 @@ namespace WOTRMultiplayer.Services
             }
         }
 
-        private async Task UpdateCombatStateAsync(Networking.Messages.Contracts.NetworkCombatState networkCombatState, List<Networking.Messages.Contracts.NetworkAreaEffect> networkAreaEffects, bool isFullUpdate)
+        private async Task<bool> UpdateCombatStateAsync(Networking.Messages.Contracts.NetworkCombatState networkCombatState,
+            List<Networking.Messages.Contracts.NetworkAreaEffect> networkAreaEffects, bool isFullUpdate,
+            Networking.Messages.Contracts.MechanicalBatch batch = null)
         {
             var combatState = Mapper.Map<NetworkCombatState>(networkCombatState);
             var areaEffects = Mapper.Map<List<NetworkAreaEffect>>(networkAreaEffects);
             lock (ActionLock)
             {
-                Game.Combat.TriggeredAreaEffects.AddRange(areaEffects);
+                var game = Game;
+                var combat = game?.Combat;
+                if (combat == null)
+                    return false;
+                if (batch != null)
+                {
+                    if (!combat.Events.Accept(game, batch, Logger, out var events))
+                        return false;
+                    combatState.Events = events;
+                    combatState.RoundCombatSeed = combat.Seed;
+                }
+                var current = CaptureCombatGuard();
+                combatState.StillCurrent = () => current() && (isFullUpdate ||
+                    combat.Turn is { Stage: NetworkCombatTurnStage.Initialization, Seed: null });
+                combat.TriggeredAreaEffects.AddRange(areaEffects);
             }
 
             await CombatInteraction.UpdateCombatStateAsync(combatState, areaEffects, isFullUpdate);
+            return combatState.StillCurrent?.Invoke() != false;
+        }
+
+        private void OnFullAttackDecision(long sender, NotifyFullAttackDecision message)
+        {
+            lock (ActionLock)
+            {
+                if (sender != NetworkConstants.HostPlayerId || Game?.Stage != NetworkLobbyStage.Playing ||
+                    Game.Combat?.Turn is not { Stage: NetworkCombatTurnStage.Initialization or NetworkCombatTurnStage.Playing } turn ||
+                    turn.Attacks?.Receive(message) != true)
+                    Logger.LogWarning("Rejected stale, invalid or duplicate attack decision. Unit={Unit} Command={Command} Index={Index}",
+                        message.UnitId, message.Command, message.Index);
+            }
         }
 
         private async void OnNotifyCombatTurnStarted(long playerId, NotifyCombatTurnStarted message)
         {
-            if (Game.Combat?.Turn == null)
+            NetworkCombatTurn turn;
+            lock (ActionLock)
             {
-                Logger.LogError("Trying to start not initialized turn. Round={Round}, UnitId={UnitId}", message.Round, message.UnitId);
-                return;
+                turn = Game?.Combat?.Turn;
+                if (turn == null || turn.Stage != NetworkCombatTurnStage.Initialization || turn.Seed.HasValue ||
+                    (message.MechanicalStamp != null && (playerId != NetworkConstants.HostPlayerId ||
+                        message.MechanicalStamp != turn.SnapshotStamp)) ||
+                    !string.Equals(message.UnitId, turn.UnitId, StringComparison.OrdinalIgnoreCase))
+                {
+                    Logger.LogWarning("Ignoring unexpected turn start. LocalUnitId={LocalUnitId}, HostUnitId={HostUnitId}, Stage={Stage}", turn?.UnitId, message.UnitId, turn?.Stage);
+                    return;
+                }
+
+                if (Game.Combat.Round != message.Round)
+                    Logger.LogWarning("Starting turn with different Round number. LocalRound={LocalRound}, HostRound={HostRound}", Game.Combat.Round, message.Round);
+
+                turn.Seed = message.Seed;
+                turn.SnapshotStamp = message.MechanicalStamp;
+                if (message.FullAttackDecisions && message.MechanicalStamp != null)
+                    turn.Attacks = new FullAttackSync(message.MechanicalStamp, message.Seed, turn.UnitId);
             }
 
-            if (!string.Equals(message.UnitId, Game.Combat.Turn.UnitId, StringComparison.OrdinalIgnoreCase))
-            {
-                Logger.LogWarning("Starting turn with different UnitId. LocalUnitId={LocalUnitId}, HostUnitId={HostUnitId}", Game.Combat.Turn.UnitId, message.UnitId);
-            }
-
-            if (Game.Combat.Round != message.Round)
-            {
-                Logger.LogWarning("Starting turn with different Round number. LocalRound={LocalRound}, HostRound={HostRound}", Game.Combat.Round, message.Round);
-            }
-
-            Game.Combat.Turn.Seed = message.Seed;
-
-            var delay = GetTurnStartDelay();
-            Logger.LogInformation("Starting combat turn. Delay={Delay}, UnitId={UnitId}, IsAI={IsAI}, TurnSeed={TurnSeed}", delay, Game.Combat.Turn.UnitId, Game.Combat.Turn.IsAI, Game.Combat.Turn.Seed);
+            var delay = turn.IsAI ? SettingsService.GetSettings().CombatTurnDelayForAI : TimeSpan.Zero;
+            Logger.LogInformation("Starting combat turn. Delay={Delay}, UnitId={UnitId}, IsAI={IsAI}, TurnSeed={TurnSeed}", delay, turn.UnitId, turn.IsAI, turn.Seed);
             if (delay > TimeSpan.Zero)
             {
                 await Task.Delay(delay);
             }
 
-            SetCombatTurnStage(NetworkCombatTurnStage.Playing);
-            CombatInteraction.StartTurnBasedCombatTurn(Game.Combat.Turn.UnitId, () =>
+            lock (ActionLock)
+            {
+                if (Game?.Combat?.Turn != turn || turn.Stage != NetworkCombatTurnStage.Initialization)
+                    return;
+                SetCombatTurnStage(NetworkCombatTurnStage.Playing);
+            }
+            CombatInteraction.StartTurnBasedCombatTurn(turn.UnitId, () =>
             {
                 OnTurnEnded(message.UnitId);
-                Game.Combat.Turn = null;
                 Logger.LogWarning("Turn has been reset because the turn could not be started. UnitId={UnitId}", message.UnitId);
-            });
+            }, () => Game?.Combat?.Turn == turn && turn.Stage == NetworkCombatTurnStage.Playing);
         }
 
         private async void OnNotifyCombatInitializationRequired(long playerId, NotifyCombatInitializationRequired message)
@@ -1687,9 +1891,10 @@ namespace WOTRMultiplayer.Services
             Game.Combat.Seed = message.CombatSeed;
             Logger.LogInformation("Combat seed has been configured. Seed={Seed}", Game.Combat.Seed);
 
-            await UpdateCombatStateAsync(message.State, message.TriggeredAreaEffects, isFullUpdate: true);
+            if (!await UpdateCombatStateAsync(message.State, message.TriggeredAreaEffects, isFullUpdate: true))
+                return;
 
-            var confirmation = new ClientCombatInitializationCompleted();
+            var confirmation = new ClientCombatInitializationCompleted { MechanicalStamp = Game.Combat.Events.Stamp(Game), FullAttackDecisions = true, CombatExitRounds = ExitRoundsEnabled };
             Send(confirmation);
         }
 
@@ -1965,17 +2170,6 @@ namespace WOTRMultiplayer.Services
         {
             OnNetworkError?.Invoke();
             PlayerNotification.ShowModalMessage(error, args: reason);
-        }
-
-        private TimeSpan GetTurnStartDelay()
-        {
-            if (!Game.Combat.Turn.IsAI)
-            {
-                return TimeSpan.Zero;
-            }
-
-            var settings = SettingsService.GetSettings();
-            return settings.CombatTurnDelayForAI;
         }
     }
 }

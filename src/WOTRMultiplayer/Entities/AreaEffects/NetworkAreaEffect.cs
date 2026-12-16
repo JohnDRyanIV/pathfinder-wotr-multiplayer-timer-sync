@@ -14,6 +14,14 @@ namespace WOTRMultiplayer.Entities.AreaEffects
 
         public NetworkAreaEffectType Type { get; set; }
 
+        internal int RoundCombatSeed { get; set; }
+
+        internal volatile bool Recording;
+
+        internal Networking.Messages.Contracts.MechanicalEvent RoundAction { get; set; }
+
+        public string OpeningSeedId { get; set; }
+
         public override string ToString()
         {
             return Id.ToString();

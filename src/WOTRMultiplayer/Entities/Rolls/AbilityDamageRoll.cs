@@ -6,6 +6,8 @@ namespace WOTRMultiplayer.Entities.Rolls
     {
         public string TargetId { get; set; }
 
+        internal string SharedAction { get; set; }
+
         public string AbilityName { get; set; }
 
         public string AbilitySchoolId { get; set; }
@@ -17,7 +19,7 @@ namespace WOTRMultiplayer.Entities.Rolls
 
         protected override IEnumerable<string> GetRollIdentifier()
         {
-            return [TargetId, AbilityName, AbilitySchoolId];
+            return [SharedAction ?? TargetId, AbilityName, AbilitySchoolId];
         }
     }
 }

@@ -581,13 +581,16 @@ namespace WOTRMultiplayer.Services
                         var message = new NotifyCombatInitializationRequired
                         {
                             State = Mapper.Map<Networking.Messages.Contracts.NetworkCombatState>(combatState),
-                            CombatSeed = Game.Combat.Seed,
-                            TriggeredAreaEffects = Mapper.Map<List<Networking.Messages.Contracts.NetworkAreaEffect>>(Game.Combat.TriggeredAreaEffects)
+                            CombatSeed = Game.Combat.Seed
                         };
-                        Game.Combat.TriggeredAreaEffects.Clear();
+                        lock (ActionLock)
+                        {
+                            message.TriggeredAreaEffects = Mapper.Map<List<Networking.Messages.Contracts.NetworkAreaEffect>>(Game.Combat.TriggeredAreaEffects);
+                            Game.Combat.TriggeredAreaEffects.Clear();
+                            Game.Combat.IsStarted = true;
+                        }
                         Send(message);
 
-                        Game.Combat.IsStarted = true;
                         Game.Combat.PlayersFinishedStartupSequence.TryAdd(Game.LocalPlayerId, true);
 
                         return false;
@@ -1454,9 +1457,27 @@ namespace WOTRMultiplayer.Services
 
         public bool OnAreaEffectTriggered(NetworkAreaEffect areaEffect)
         {
-            if (Game.Combat != null && Game.Combat.Turn == null && Game.Combat.TriggeredAreaEffects.Add(areaEffect))
+            lock (ActionLock)
             {
-                Logger.LogDebug("Area effect has been triggered in combat mid turn. Id={Id}, Name={Name}", areaEffect.Id, areaEffect.Name);
+                if (Game.Combat is { Turn: null, Stage: NetworkCombatStage.Running } running &&
+                    running.Events.LegacyPeers.Count == 0 && areaEffect.RoundAction is { } action)
+                {
+                    areaEffect.RoundCombatSeed = running.Seed;
+                    areaEffect.Recording = true;
+                    running.Events.Record(action, areaEffect);
+                    Logger.LogDebug("Recorded area round. Area={Area}, Effect={Effect}, Sequence={Sequence}",
+                        Game.AreaInstance, action.SourceId, action.Sequence);
+                    return true;
+                }
+                if (Game.Combat is { Turn: null } combat && combat.TriggeredAreaEffects.Add(areaEffect))
+                {
+                    // Clients replay this round after installing the combat seed.
+                    if (!combat.IsStarted && combat.Stage != NetworkCombatStage.Running)
+                        areaEffect.OpeningSeedId = GetSeededContext(SeedKind.All).Id;
+
+                    Logger.LogDebug("Area effect triggered. Id={Id}, Name={Name}, OpeningSeed={OpeningSeed}",
+                        areaEffect.Id, areaEffect.Name, areaEffect.OpeningSeedId);
+                }
             }
 
             return true;
@@ -1618,6 +1639,7 @@ namespace WOTRMultiplayer.Services
                .On<NotifyCombatDataCollected>(OnNotifyCombatDataCollected)
                .On<NotifyCombatDataDiscrepancyConfirmed>(OnNotifyCombatDataDiscrepancyConfirmed)
                .On<NotifyCombatUnitsExclusionConfirmed>(OnNotifyCombatUnitsExclusionConfirmed)
+               .On<ClientCombatExitRoundsProcessed>(OnExitReceipt)
                .On<ClientCombatInitializationCompleted>(OnClientCombatInitializationCompleted)
                .On<ClientCombatTurnStarted>(OnClientCombatTurnStarted)
                .On<ClientCombatTurnStartSynchronized>(OnClientCombatTurnSynchronized)
@@ -1691,26 +1713,38 @@ namespace WOTRMultiplayer.Services
 
         private async void OnClientInvalidUnitTurnStartRequested(long receivedFrom, ClientInvalidUnitTurnStartRequested message)
         {
-            var player = GetPlayer(receivedFrom);
-            if (player == null)
-            {
-                return;
-            }
-
-            if (!string.Equals(Game.Combat.Turn?.UnitId, message.UnitId, StringComparison.OrdinalIgnoreCase))
-            {
-                Logger.LogWarning("Skipping invalid unit notification as unit doesn't match. TurnUnitId={TurnUnitId}, UnitId={UnitId}", Game.Combat.Turn?.UnitId, message.UnitId);
-                return;
-            }
-
+            NetworkPlayer player;
+            Func<bool> beginReset;
             lock (ActionLock)
             {
-                Game.Combat.Turn = null;
-                Game.Combat.PlayersNextTurnInitialization.Clear();
+                player = GetPlayer(receivedFrom);
+                if (player?.LobbySyncStatus != NetworkLobbySyncStatus.Succeed ||
+                    Game?.Combat is not { Stage: NetworkCombatStage.Running,
+                        Turn: { Stage: NetworkCombatTurnStage.Starting } turn } combat ||
+                    !string.Equals(turn.UnitId, message.UnitId, StringComparison.OrdinalIgnoreCase) ||
+                    (message.MechanicalStamp != null && message.MechanicalStamp != combat.Events.Stamp(Game)) ||
+                    !turn.PendingOrderCorrections.Remove(receivedFrom))
+                    return;
+
+                var current = CaptureCombatGuard();
+                beginReset = () =>
+                {
+                    lock (ActionLock)
+                    {
+                        if (!current() || combat.Stage != NetworkCombatStage.Running ||
+                            turn.Stage != NetworkCombatTurnStage.Starting || GetPlayer(receivedFrom) != player ||
+                            player.LobbySyncStatus != NetworkLobbySyncStatus.Succeed ||
+                            (combat.PlayersNextTurnInitialization.TryGetValue(turn.UnitId, out var ready) && ready.Contains(receivedFrom)))
+                            return false;
+                        combat.Turn = null;
+                        combat.PlayersNextTurnInitialization.Clear();
+                        return true;
+                    }
+                };
             }
 
-            // killing unit seems fine? desynced (did not spawn for everyone) unit cannot start turn anyway, so it must have been killed during combat startup where unit auto-kill is not enabled yet
-            await CombatInteraction.KillUnitAndResetTurnAsync(player, message.UnitId);
+            // Only the corrected client's finally-dead callback can take this path.
+            await CombatInteraction.KillUnitAndResetTurnAsync(player, message.UnitId, beginReset);
         }
 
         private async void OnNotifyCombatInitiated(long receivedFrom, NotifyCombatInitiated message)
@@ -1800,19 +1834,30 @@ namespace WOTRMultiplayer.Services
 
         private async void OnNotifyCombatLocalTurnEnded(long receivedFrom, NotifyCombatLocalTurnEnded message)
         {
-            await WaitForTurnToBeCompletedAsync();
-
+            NetworkCombatTurn turn;
+            Func<bool> current;
             lock (ActionLock)
             {
-                Game.Combat.Turn.PlayersEndTurnInitialization.Add(message.PlayerId);
+                turn = Game?.Combat?.Turn;
+                if (turn == null || !turn.MatchesEndStamp(message.TurnStamp) || receivedFrom != message.PlayerId ||
+                    GetPlayer(receivedFrom)?.LobbySyncStatus != NetworkLobbySyncStatus.Succeed ||
+                    !string.Equals(turn.UnitId, message.UnitId, StringComparison.OrdinalIgnoreCase) ||
+                    turn.Stage is not (NetworkCombatTurnStage.Playing or NetworkCombatTurnStage.Ending))
+                    return;
+                var sameTurn = CaptureCombatGuard();
+                current = () => sameTurn() && turn.Stage is (NetworkCombatTurnStage.Playing or NetworkCombatTurnStage.Ending);
             }
 
-            // AI turn is ended automatically by the game
-            if (!Game.Combat.Turn.IsAI)
+            await WaitForTurnToBeCompletedAsync(current);
+            lock (ActionLock)
             {
-                CombatInteraction.EndCombatTurn(message.UnitId);
+                if (!current() || GetPlayer(receivedFrom)?.LobbySyncStatus != NetworkLobbySyncStatus.Succeed ||
+                    !turn.PlayersEndTurnInitialization.Add(receivedFrom))
+                    return;
             }
 
+            if (!turn.IsAI && turn.Stage == NetworkCombatTurnStage.Playing)
+                CombatInteraction.EndCombatTurn(message.UnitId, () => current() && turn.Stage == NetworkCombatTurnStage.Playing);
             TryEndTurn();
         }
 
@@ -1940,26 +1985,132 @@ namespace WOTRMultiplayer.Services
 
         private void OnClientCombatTurnEndSynchronized(long playerId, ClientCombatTurnEndSynchronized message)
         {
-            Game.Combat.Turn.PlayersEndTurnSynchronization.Add(playerId);
+            lock (ActionLock)
+            {
+                if (Game?.Combat?.Turn is not { Stage: NetworkCombatTurnStage.EndSynchronization } turn ||
+                    !turn.MatchesEndStamp(message.TurnStamp) ||
+                    GetPlayer(playerId)?.LobbySyncStatus != NetworkLobbySyncStatus.Succeed ||
+                    !string.Equals(turn.UnitId, message.UnitId, StringComparison.OrdinalIgnoreCase) ||
+                    !turn.PlayersEndTurnSynchronization.Add(playerId))
+                    return;
+            }
             TryEndTurn();
         }
 
         private void OnClientCombatTurnSynchronized(long playerId, ClientCombatTurnStartSynchronized message)
         {
-            AddPlayerReadyStatus(PlayerTurnReadinessType.UnitSynchronization, playerId, message.UnitId);
+            lock (ActionLock)
+            {
+                if (Game?.Combat is not { Turn: { Stage: NetworkCombatTurnStage.StartSynchronization } turn } combat ||
+                    !string.Equals(turn.UnitId, message.UnitId, StringComparison.OrdinalIgnoreCase) ||
+                    (message.MechanicalStamp != combat.Events.Stamp(Game) &&
+                        !(message.MechanicalStamp == null && combat.Events.LegacyPeers.Contains(playerId))))
+                {
+                    Logger.LogWarning("Ignoring stale combat snapshot confirmation. Player={Player}, Stamp={Stamp}", playerId, message.MechanicalStamp);
+                    return;
+                }
+                AddPlayerReadyStatus(PlayerTurnReadinessType.UnitSynchronization, playerId, turn.UnitId);
+            }
             TryStartTurn();
         }
 
         private void OnClientCombatTurnStarted(long playerId, ClientCombatTurnStarted started)
         {
-            AddPlayerReadyStatus(PlayerTurnReadinessType.Start, playerId, started.UnitId);
+            lock (ActionLock)
+            {
+                if (Game?.Combat is not { } combat ||
+                    (started.MechanicalStamp != combat.Events.Stamp(Game) &&
+                        !(started.MechanicalStamp == null && combat.Events.LegacyPeers.Contains(playerId))))
+                {
+                    Logger.LogWarning("Ignoring stale turn readiness. Player={Player}, Stamp={Stamp}", playerId, started.MechanicalStamp);
+                    return;
+                }
+                if (GetPlayer(playerId) == null)
+                    return;
+                if (string.Equals(combat.Turn?.UnitId, started.UnitId, StringComparison.OrdinalIgnoreCase))
+                    combat.Turn?.PendingOrderCorrections.Remove(playerId);
+                AddPlayerReadyStatus(PlayerTurnReadinessType.Start, playerId, started.UnitId);
+            }
 
             TryStartTurn();
         }
 
+        // A receipt belongs to the retired batch. Never hold native teardown or
+        // retry damage just because an acknowledgment was lost.
+        private readonly Dictionary<string, HashSet<long>> _exitReceipts = new();
+
+        // Under ActionLock. Only claim the turn for a completed exit batch
+        // negotiated by every recipient. Keep it claimed after Drain.
+        private List<long> ExitRecipients()
+        {
+            if (Game?.Combat is not { Stage: NetworkCombatStage.Running,
+                    Turn: { Stage: NetworkCombatTurnStage.Starting, Seed: null } } combat ||
+                !combat.Events.CanSealExit)
+                return null;
+            var peers = GetSyncedPlayers().Select(p => p.Id).Where(id => id != NetworkConstants.HostPlayerId).ToList();
+            return peers.Count > 0 && peers.All(combat.Events.ExitPeers.Contains) ? peers : null;
+        }
+
+        internal bool ClosingTurnReserved() => Game?.Combat is { ExitAnnounced: true } combat && ExitRoundsEnabled &&
+            (combat.Events.ExitReceipt != null || ExitRecipients() != null);
+
+        protected override void OnCombatClosing()
+        {
+            var peers = ExitRecipients();
+            if (peers == null) return;
+            var combat = Game.Combat;
+            var batch = combat.Events.Drain(Game);
+            var key = combat.Events.Stamp(Game);
+            combat.Events.ExitReceipt = key;
+            var message = new NotifyCombatExitRounds { Receipt = key, Batch = batch };
+            var waiting = new HashSet<long>(peers);
+            _exitReceipts.Add(key, waiting);
+            _ = ExpireExitReceipt(key, waiting);
+            foreach (var peer in peers) Send(peer, message);
+            Logger.LogInformation("Sent exit rounds. Receipt={Receipt} Through={Through} Count={Count}",
+                key, batch.Through, batch.Events.Count);
+        }
+
+        private async Task ExpireExitReceipt(string key, HashSet<long> waiting)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            lock (ActionLock)
+            {
+                if (!_exitReceipts.TryGetValue(key, out var current) || current != waiting) return;
+                _exitReceipts.Remove(key);
+                Logger.LogWarning("Unconfirmed exit rounds. Receipt={Receipt} Players={Players}", key, string.Join(",", waiting));
+            }
+        }
+
+        private void OnExitReceipt(long from, ClientCombatExitRoundsProcessed reply)
+        {
+            lock (ActionLock)
+            {
+                if (reply.Receipt == null || !_exitReceipts.TryGetValue(reply.Receipt, out var peers) || !peers.Remove(from))
+                    return;
+                if (peers.Count == 0) _exitReceipts.Remove(reply.Receipt);
+                Logger.LogInformation("Exit round receipt. Receipt={Receipt} Player={Player} Completed={Completed}",
+                    reply.Receipt, from, reply.Completed);
+            }
+        }
+
         private void OnClientCombatInitializationCompleted(long playerId, ClientCombatInitializationCompleted message)
         {
-            Game.Combat.PlayersFinishedStartupSequence.TryAdd(playerId, true);
+            lock (ActionLock)
+            {
+                // Decide before Running. A late fallback at Drain would leave
+                // the host on occurrence RNG and clients on ordinary round RNG.
+                if (Game?.Combat is not { Stage: NetworkCombatStage.Finalizing } combat ||
+                    (message.MechanicalStamp != null && message.MechanicalStamp != combat.Events.Stamp(Game)))
+                    return;
+                if (message.MechanicalStamp == null && combat.Events.LegacyPeers.Add(playerId))
+                    Logger.LogWarning("Legacy client {Player}, retaining original area replay for this combat", playerId);
+                if (message.FullAttackDecisions && message.MechanicalStamp != null)
+                    combat.AttackPeers.Add(playerId);
+                if (ExitRoundsEnabled && message.CombatExitRounds && message.MechanicalStamp != null)
+                    combat.Events.ExitPeers.Add(playerId);
+                combat.PlayersFinishedStartupSequence.TryAdd(playerId, true);
+            }
         }
 
         private async void OnClientDialogStartRequested(long playerId, ClientDialogStartRequested message)
@@ -2146,7 +2297,48 @@ namespace WOTRMultiplayer.Services
                 TryEnableDialogContinueButton();
 
                 TryEndForcedPause(Game.LocalPlayerId);
+
+                RecheckTurnAfterDisconnect(playerId);
             }
+        }
+
+        private void RecheckTurnAfterDisconnect(long playerId)
+        {
+            if (Game?.Combat is not { Stage: NetworkCombatStage.Running } combat)
+                return;
+
+            foreach (var tracker in new[] { combat.PlayersNextTurnInitialization, combat.PlayersNextTurnSynchronization })
+            {
+                foreach (var entry in tracker)
+                    if (entry.Value.Remove(playerId) && entry.Value.Count == 0)
+                        tracker.TryRemove(entry.Key, out _);
+            }
+            var turn = combat.Turn;
+            if (turn == null)
+                return;
+            turn.PendingOrderCorrections.Remove(playerId);
+            turn.PlayersEndTurnInitialization.Remove(playerId);
+            turn.PlayersEndTurnSynchronization.Remove(playerId);
+            var stage = turn.Stage;
+            if (stage is not (NetworkCombatTurnStage.Starting or NetworkCombatTurnStage.StartSynchronization
+                or NetworkCombatTurnStage.Ending or NetworkCombatTurnStage.EndSynchronization))
+                return;
+
+            // No further readiness message is guaranteed. Both barriers can
+            // collect a native snapshot, so resume on the game thread.
+            var current = CaptureCombatGuard();
+            CombatInteraction.PostTurnCheck(() =>
+            {
+                lock (ActionLock)
+                {
+                    if (!current() || combat.Stage != NetworkCombatStage.Running || turn.Stage != stage)
+                        return;
+                    if (stage is NetworkCombatTurnStage.Starting or NetworkCombatTurnStage.StartSynchronization)
+                        TryStartTurn();
+                    else
+                        TryEndTurn();
+                }
+            });
         }
 
         private void OnClientGameServerConnectionConfirmed(long playerId, ClientGameServerConnectionConfirmed message)
@@ -2627,10 +2819,16 @@ namespace WOTRMultiplayer.Services
         {
             try
             {
-                Logger.LogInformation("Checking if turn could be started. Round={Round}, UnitId={UnitId}", Game.Combat.Round, Game.Combat.Turn?.UnitId);
-
+                NetworkCombatTurn turn;
                 lock (ActionLock)
                 {
+                    if (Game?.Combat == null) return;
+                    if (ClosingTurnReserved())
+                    {
+                        Logger.LogInformation("Skipped turn start during negotiated combat exit. UnitId={UnitId}", Game.Combat.Turn?.UnitId);
+                        return;
+                    }
+                    Logger.LogInformation("Checking if turn could be started. Round={Round}, UnitId={UnitId}", Game.Combat.Round, Game.Combat.Turn?.UnitId);
                     if (Game.Combat.Turn == null
                         || (Game.Combat.Turn.Stage != NetworkCombatTurnStage.Starting && Game.Combat.Turn.Stage != NetworkCombatTurnStage.StartSynchronization))
                     {
@@ -2660,8 +2858,10 @@ namespace WOTRMultiplayer.Services
 
                             var desyncedTurnStartMessage = new NotifyInvalidCombatTurnStarted
                             {
+                                MechanicalStamp = Game.Combat.Events.Stamp(Game),
                                 UnitId = Game.Combat.Turn.UnitId,
                             };
+                            Game.Combat.Turn.PendingOrderCorrections.Add(playerId);
                             Send(playerId, desyncedTurnStartMessage);
                         }
 
@@ -2681,10 +2881,15 @@ namespace WOTRMultiplayer.Services
                         var combatState = CombatInteraction.GetCombatState();
                         var syncMessage = new NotifyCombatTurnStartSynchronizationRequired
                         {
+                            Mechanics = Game.Combat.Events.Drain(Game),
                             CombatState = Mapper.Map<Networking.Messages.Contracts.NetworkCombatState>(combatState),
                             TriggeredAreaEffects = Mapper.Map<List<Networking.Messages.Contracts.NetworkAreaEffect>>(Game.Combat.TriggeredAreaEffects)
                         };
                         Game.Combat.TriggeredAreaEffects.Clear();
+                        if (WOTRMultiplayer.Services.GameInteraction.MechanicalComparison.Enabled)
+                            foreach (var e in syncMessage.Mechanics.Events)
+                                Logger.LogInformation("Host round. Boundary={Boundary}, Sequence={Sequence}, Effect={Effect}, Targets={Targets}",
+                                    syncMessage.Mechanics.Boundary, e.Sequence, e.SourceId, string.Join(",", e.Targets));
                         Send(syncMessage);
                     }
 
@@ -2700,9 +2905,31 @@ namespace WOTRMultiplayer.Services
 
                     ValueGenerator.ResetSeededGenerators(IdentifierLifetime.CombatTurn);
                     Game.Combat.Turn.Seed = CreateRandomSeed();
+                    Game.Combat.Turn.SnapshotStamp = Game.Combat.Events.Stamp(Game);
+
+                    var active = Game.Combat.Turn;
+                    var recipients = Game.Players.Where(p => p.Id != NetworkConstants.HostPlayerId).ToList();
+                    if (recipients.Count > 0 && recipients.All(p =>
+                        p.LobbySyncStatus == NetworkLobbySyncStatus.Succeed && Game.Combat.AttackPeers.Contains(p.Id)))
+                    {
+                        active.Attacks = new FullAttackSync(Game.Combat.Events.Stamp(Game), active.Seed.Value, active.UnitId,
+                            decision =>
+                            {
+                                lock (ActionLock)
+                                {
+                                    if (Game?.Combat?.Turn != active || active.Stage != NetworkCombatTurnStage.Playing)
+                                        return;
+                                    foreach (var peer in recipients)
+                                        if (Game.Players.Contains(peer) && peer.LobbySyncStatus == NetworkLobbySyncStatus.Succeed)
+                                            Send(peer.Id, decision);
+                                }
+                            });
+                    }
 
                     var message = new NotifyCombatTurnStarted
                     {
+                        FullAttackDecisions = active.Attacks != null,
+                        MechanicalStamp = Game.Combat.Events.Stamp(Game),
                         Round = Game.Combat.Round,
                         UnitId = Game.Combat.Turn.UnitId,
                         Seed = Game.Combat.Turn.Seed.Value,
@@ -2710,9 +2937,11 @@ namespace WOTRMultiplayer.Services
 
                     Send(message);
                     SetCombatTurnStage(NetworkCombatTurnStage.Playing);
+                    turn = Game.Combat.Turn;
                 }
 
-                CombatInteraction.StartTurnBasedCombatTurn(Game.Combat.Turn.UnitId);
+                CombatInteraction.StartTurnBasedCombatTurn(turn.UnitId, isCurrent:
+                    () => Game?.Combat?.Turn == turn && turn.Stage == NetworkCombatTurnStage.Playing);
             }
             catch (Exception ex)
             {
@@ -2748,10 +2977,13 @@ namespace WOTRMultiplayer.Services
             {
                 lock (ActionLock)
                 {
-                    Logger.LogInformation("Checking if turn could be ended. Round={Round}, UnitId={UnitId}, IsAI={IsAI}", Game.Combat.Round, Game.Combat.Turn.UnitId, Game.Combat.Turn.IsAI);
-                    var allPlayers = GetSyncedPlayersCount();
+                    if (Game?.Combat?.Turn is not { Stage: NetworkCombatTurnStage.Ending or NetworkCombatTurnStage.EndSynchronization } turn)
+                        return;
+                    Logger.LogInformation("Checking if turn could be ended. Round={Round}, UnitId={UnitId}, IsAI={IsAI}", Game.Combat.Round, turn.UnitId, turn.IsAI);
+                    var required = GetSyncedPlayers();
+                    var allPlayers = required.Count;
 
-                    var initializedPlayers = Game.Combat.Turn.PlayersEndTurnInitialization.Count;
+                    var initializedPlayers = required.Count(p => turn.PlayersEndTurnInitialization.Contains(p.Id));
                     if (initializedPlayers < allPlayers)
                     {
                         Logger.LogInformation("Can't end turn due to missing player turn end initialization. ReadyPlayers={ReadyPlayers}, RequiredPlayers={RequiredPlayers}", initializedPlayers, allPlayers);
@@ -2764,12 +2996,13 @@ namespace WOTRMultiplayer.Services
                         var units = CombatInteraction.GetUnitsInCombat();
                         var turnEndSyncMessage = new NotifyCombatTurnEndSynchronizationRequired
                         {
+                            TurnStamp = turn.EndStamp,
                             Units = Mapper.Map<List<Networking.Messages.Contracts.NetworkUnit>>(units)
                         };
                         Send(turnEndSyncMessage);
                     }
 
-                    var turnEndSyncedPlayers = Game.Combat.Turn.PlayersEndTurnSynchronization.Count;
+                    var turnEndSyncedPlayers = required.Count(p => turn.PlayersEndTurnSynchronization.Contains(p.Id));
                     if (turnEndSyncedPlayers < allPlayers)
                     {
                         Logger.LogInformation("Can't end turn due to missing player turn end synchronization. ReadyPlayers={ReadyPlayers}, RequiredPlayers={RequiredPlayers}", turnEndSyncedPlayers, allPlayers);
@@ -2777,7 +3010,7 @@ namespace WOTRMultiplayer.Services
                     }
 
                     Logger.LogInformation("Turn has been ended");
-                    var turnEndMessage = new NotifyCombatTurnEnded();
+                    var turnEndMessage = new NotifyCombatTurnEnded { TurnStamp = turn.EndStamp };
                     Send(turnEndMessage);
 
                     // Game calls 'turn end' every tick, no need for extra calls

@@ -4,6 +4,10 @@ namespace WOTRMultiplayer.Entities.Combat
 {
     public class NetworkUnitMoveTo
     {
+        internal System.Action<System.Action> Schedule { get; set; }
+
+        internal System.Func<bool> StillCurrent { get; set; }
+
         public string InitiatorUnitId { get; set; }
 
         public NetworkVector3 Position { get; set; }

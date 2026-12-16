@@ -1,3 +1,7 @@
+### Multiplayer development
+
+Start with the [handoff](handoff.md), [test runner](../../tools/regression/README.md) and [engine index](engine-index.md). Use Release for offline checks. The Debug post-build event copies files into the configured game. The debugging instructions below change a game installation.
+
 ### Env config
 Set `WOTR_PATH` environment var to target Wrath game folder, e.g. `D:\Games\Steam\steamapps\common\Pathfinder Second Adventure`
 

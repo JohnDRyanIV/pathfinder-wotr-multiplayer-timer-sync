@@ -27,6 +27,9 @@ namespace WOTRMultiplayer.Networking.Messages.Contracts
         [LogMe]
         public TimeSpan TimeLeft { get; set; }
 
+        [ProtoMember(14)]
+        public long? OverdueTicks { get; set; }
+
         [ProtoMember(6)]
         [LogMe]
         public TimeSpan NextTickTime { get; set; }

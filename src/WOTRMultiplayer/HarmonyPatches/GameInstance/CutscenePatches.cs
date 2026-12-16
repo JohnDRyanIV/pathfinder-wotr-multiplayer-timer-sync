@@ -17,7 +17,32 @@ namespace WOTRMultiplayer.HarmonyPatches.GameInstance
     {
         // These gameplay tracks are not marked IsBackground. Match the cutscene
         // blueprint, not the entire map, so dialogue and camera timing stay local.
-        private static readonly HashSet<BlueprintGuid> EnvironmentalScenes = new()
+        private static readonly HashSet<BlueprintGuid> TrapScenes = new()
+        {
+            BlueprintGuid.Parse("81a90c6441e2437f87db3105720ee2cf"), // DLC5_FreezingHellRain
+            BlueprintGuid.Parse("ca5bb1659f1f40f683076dc28c63b92d"), // DLC5_FreezingRainControl
+            BlueprintGuid.Parse("59d6ab94fca44f5c954aaa0971fabce1"), // DLC5_MiniFreezingRainControl
+            BlueprintGuid.Parse("15dffebf30dd44e9996e4a2a7114cc7e"), // DLC5_SithhudSwordHand
+            BlueprintGuid.Parse("02670f182f1018046bb7c97a79b7f54a"), // ActivateCycleTrap1
+            BlueprintGuid.Parse("5abfc2ed7d64cdf47af38036daa022e6"), // ActivateCycleTrap2
+            BlueprintGuid.Parse("d662705950e214f4b91a5ef4cbc5dc45"), // MinotaurAltarTrap
+            BlueprintGuid.Parse("94b16b6932704515b5697fc00a7c6766"), // SuperTrapActivated
+            BlueprintGuid.Parse("a5768091c2b82fb468af2c595271c446"), // LabyrinthTrapsController
+            BlueprintGuid.Parse("90fe21742e9d4ec7a270747d440ec632"), // magic_scroll_activate
+        };
+
+        // Named actions can be copied across parallel tracks. Include the owning command.
+        internal static string TrapActionId(Kingmaker.ElementsSystem.Element element)
+        {
+            var player = CommandAction.PlayerData.Current?.Player;
+            if (player?.Cutscene == null || !TrapScenes.Contains(player.Cutscene.AssetGuid) ||
+                element.Owner is not CommandAction command || CutsceneController.Skipping)
+                return null;
+
+            return $"{player.Cutscene.AssetGuid}:{player.PlayActionId}:{command.AssetGuid}:{element.name}";
+        }
+
+        private static readonly HashSet<BlueprintGuid> EnvironmentalScenes = new(TrapScenes)
         {
             // Blackwater (KohhDungeon) TeslaTrap 1-4 and ChemicalLabFire
             BlueprintGuid.Parse("0cc91e65c4cdefa4fa1620143be2ff6d"),
@@ -85,11 +110,11 @@ namespace WOTRMultiplayer.HarmonyPatches.GameInstance
                     var track = eligible[min + choice.Value.Index];
                     if (System.Environment.GetEnvironmentVariable("WOTR_TRACE_DELAYS") == "1")
                     {
-                        var command = track.Track.Commands[0];
+                        var command = track.Track.Commands?.FirstOrDefault();
                         var spell = (command as CommandAction)?.Action?.Actions?.OfType<TrapCastSpell>().FirstOrDefault()?.Spell;
                         Main.GetLogger<CutscenePatches>().LogInformation(
                             "Gate selected {GateId} activation {Sequence} track {TrackIndex} of {Count} command {Command} spell {Spell}",
-                            id, choice.Value.Sequence, track.TrackIndex, eligible.Count, command.AssetGuid, spell?.name);
+                            id, choice.Value.Sequence, track.TrackIndex, eligible.Count, command?.AssetGuid, spell?.name);
                     }
                     return track;
                 }

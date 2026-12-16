@@ -35,6 +35,7 @@ using WOTRMultiplayer.Entities.Combat.Crusades;
 using WOTRMultiplayer.Entities.Units;
 using WOTRMultiplayer.Entities.Units.Parts;
 using WOTRMultiplayer.Extensions;
+using WOTRMultiplayer.HarmonyPatches.Combat;
 
 namespace WOTRMultiplayer.Services.GameInteraction
 {
@@ -172,12 +173,15 @@ namespace WOTRMultiplayer.Services.GameInteraction
                 || turnStatus == TurnController.TurnStatus.Ending;
         }
 
-        public void StartTurnBasedCombatTurn(string unitId, Action onInvalidUnit = null)
+        public void StartTurnBasedCombatTurn(string unitId, Action onInvalidUnit = null, Func<bool> isCurrent = null, bool restoreMembership = false)
         {
             _mainThreadAccessor.Post(() =>
             {
                 try
                 {
+                    if (isCurrent != null && !isCurrent())
+                        return;
+
                     var currentUnit = _gameStateLookupService.GetUnitEntity(unitId);
                     if (currentUnit == null)
                     {
@@ -195,6 +199,22 @@ namespace WOTRMultiplayer.Services.GameInteraction
                         return;
                     }
 
+                    // A corrected turn can refer to a reinforcement that locally left
+                    // combat. Join through the normal authorization patch on this same
+                    // game-thread tick. A rejected join must never report a dead unit.
+                    if (restoreMembership && !currentUnit.IsInCombat)
+                    {
+                        _logger.LogWarning("Restoring combat membership before turn start. UnitId={UnitId}", unitId);
+                        AddUnitToCombat(currentUnit);
+                        if (!currentUnit.IsInCombat)
+                        {
+                            _logger.LogError("Combat join refused before turn start. UnitId={UnitId}", unitId);
+                            return;
+                        }
+                        if (isCurrent != null && !isCurrent())
+                            return;
+                    }
+
                     _logger.LogInformation("Starting turn. UnitId={UnitId}", unitId);
                     Game.Instance.TurnBasedCombatController.StartTurn(currentUnit);
                 }
@@ -206,12 +226,19 @@ namespace WOTRMultiplayer.Services.GameInteraction
             });
         }
 
-        public void EndCombatTurn(string unitId)
+        public bool ReplayExitRound(WOTRMultiplayer.Networking.Messages.Contracts.MechanicalEvent action, int seed) =>
+            AreaRoundExecution.Replay(action, seed, _gameStateLookupService, _logger);
+
+        public void PostTurnCheck(Action check) => _mainThreadAccessor.Post(check);
+
+        public void EndCombatTurn(string unitId, Func<bool> isCurrent = null)
         {
             _mainThreadAccessor.Post(() =>
             {
                 try
                 {
+                    if (isCurrent != null && !isCurrent())
+                        return;
                     var turn = Game.Instance.TurnBasedCombatController.CurrentTurn;
                     if (turn == null)
                     {
@@ -265,6 +292,12 @@ namespace WOTRMultiplayer.Services.GameInteraction
             {
                 try
                 {
+                    if (networkCombatState.StillCurrent?.Invoke() == false)
+                    {
+                        _logger.LogWarning("Discarding queued combat update after a transition");
+                        taskCompletion.SetResult(false);
+                        return;
+                    }
                     _logger.LogInformation("Updating combat state");
                     var turnBasedController = Game.Instance.TurnBasedCombatController;
                     if (isFullUpdate)
@@ -292,11 +325,105 @@ namespace WOTRMultiplayer.Services.GameInteraction
                         }
                     }
 
-                    UpdateCombatState(networkCombatState, isFullUpdate);
+                    // The host snapshot already includes these actions. Replay before
+                    // the normal health/buff corrections, once on the Unity thread.
+                    foreach (var action in networkCombatState.Events)
+                    {
+                        if (networkCombatState.StillCurrent?.Invoke() == false)
+                            break;
+                        try
+                        {
+                            AreaRoundExecution.Replay(action, networkCombatState.RoundCombatSeed, _gameStateLookupService, _logger);
+                        }
+                        catch (Exception error)
+                        {
+                            _logger.LogError(error, "Area round failed. Effect={Effect}, Sequence={Sequence}", action.SourceId, action.Sequence);
+                        }
+                    }
+                    if (networkCombatState.StillCurrent?.Invoke() == false)
+                    {
+                        taskCompletion.SetResult(false);
+                        return;
+                    }
+                    void Finish()
+                    {
+                        var first = ReplayCommonFirst(networkCombatState, networkAreaEffects, isFullUpdate,
+                            Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_COMMON_FIRST") == "1");
+                        if (first) _logger.LogInformation("Replaying common rounds before correction. Count={Count}", networkAreaEffects.Count);
+                        // Initialization needs the host's membership and positions before
+                        // HandleRound, but accumulated damage already includes that round.
+                        var opening = DeferOpeningHealth(networkCombatState, networkAreaEffects, isFullUpdate,
+                            Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_OPENING_HEALTH") == "1");
+                        var recipients = opening ? OpeningRecipients(networkCombatState.AreaEffects, networkAreaEffects,
+                            effect => _gameStateLookupService.GetAreaEffect(effect)?.View != null) : null;
+                        var pending = recipients?.Count > 0 ? new List<(UnitEntityData unit, NetworkUnit remote)>() : null;
+                        var applied = ApplyRoundAndSnapshot(first, networkCombatState.StillCurrent,
+                            () => TriggerAreaEffects(networkAreaEffects, first || opening ? networkCombatState.StillCurrent : null),
+                            () =>
+                            {
+                                var compare = !isFullUpdate && MechanicalComparison.Enabled
+                                    ? MechanicalComparison.Report(_logger, "turn start", networkCombatState, GetCombatState) : null;
+                                UpdateCombatState(networkCombatState, isFullUpdate, pending, recipients);
+                                compare?.Invoke();
+                            });
+                        if (applied && pending != null)
+                        {
+                            foreach (var (unit, remote) in pending)
+                            {
+                                if (!networkCombatState.StillCurrent()) { applied = false; break; }
+                                if (unit.IsDisposed || unit != _gameStateLookupService.GetUnitEntity(remote.Id)) continue;
+                                _logger.LogInformation("Opening health after rounds. Unit={Unit} Actual={Actual} Expected={Expected}",
+                                    remote.Id, unit.Damage, remote.Descriptor.Damage);
+                                if (unit.Damage != remote.Descriptor.Damage) UpdateUnitHealth(unit, remote);
+                            }
+                        }
+                        taskCompletion.SetResult(applied);
+                    }
 
-                    TriggerAreaEffects(networkAreaEffects);
-
-                    taskCompletion.SetResult(true);
+                    var pendingZone = ZoneEntry.Enabled && !isFullUpdate && networkCombatState.StillCurrent != null &&
+                        networkCombatState.Events.Count == 0 && networkAreaEffects.Count == 0
+                        ? PrepareZoneEntries(networkCombatState) : null;
+                    string Pending() => pendingZone != null ? pendingZone() : PendingRoundConsequence(networkCombatState);
+                    if (!isFullUpdate && (pendingZone != null || (networkCombatState.Events.Count != 0 &&
+                        Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_SETTLE") == "1")) &&
+                        Pending() is { } target)
+                    {
+                        // Let the native life and area controllers settle the negative-HP
+                        // target before replacing membership. Never run the round twice.
+                        var watch = System.Diagnostics.Stopwatch.StartNew();
+                        int polls = 0;
+                        _logger.LogInformation("Awaiting round consequence. Unit={Unit}", target);
+                        void Check()
+                        {
+                            try
+                            {
+                                if (networkCombatState.StillCurrent?.Invoke() != true)
+                                {
+                                    taskCompletion.TrySetResult(false);
+                                    return;
+                                }
+                                if (Pending() is { } pending)
+                                {
+                                    if (++polls < 64 && watch.ElapsedMilliseconds < 1000)
+                                    {
+                                        _mainThreadAccessor.Post(Check);
+                                        return;
+                                    }
+                                    _logger.LogWarning("Round consequence timeout. Unit={Unit}. Using normal correction", pending);
+                                }
+                                else _logger.LogInformation("Round consequence settled. Polls={Polls} Ms={Ms}", polls+1, watch.ElapsedMilliseconds);
+                                Finish();
+                            }
+                            catch (Exception error)
+                            {
+                                _logger.LogError(error, "Deferred combat update failed");
+                                taskCompletion.TrySetException(error);
+                            }
+                        }
+                        _mainThreadAccessor.Post(Check);
+                        return;
+                    }
+                    Finish();
                 }
                 catch (Exception ex)
                 {
@@ -307,6 +434,78 @@ namespace WOTRMultiplayer.Services.GameInteraction
             });
 
             return taskCompletion.Task;
+        }
+
+        private Func<string> PrepareZoneEntries(NetworkCombatState state)
+        {
+            // A host-only permanent self buff and increased damage can both
+            // be consequences of crossing a zone. Move once, then allow the
+            // regular native controller to evaluate eligibility and trigger.
+            var pending = new List<(UnitEntityData unit, string effect)>();
+            foreach (var remote in state.Units)
+            {
+                if (remote.Position == null || remote.Descriptor == null || remote.BuffCollection?.Buffs == null) continue;
+                var unit = _gameStateLookupService.GetUnitEntity(remote.Id);
+                if (unit == null || unit.View == null || unit.RiderPart != null || !unit.IsInGame ||
+                    unit.Damage >= remote.Descriptor.Damage) continue;
+                foreach (var buff in remote.BuffCollection.Buffs)
+                {
+                    if (!buff.IsPermanent || buff.CasterId != remote.Id ||
+                        unit.Buffs.Enumerable.Any(b => b.Blueprint.AssetGuid.ToString() == buff.BlueprintId)) continue;
+                    foreach (var data in Game.Instance.State.ScriptZones.All)
+                    {
+                        var zone = data.View;
+                        if (zone == null || !zone.IsActive || ZoneEntry.Effect(zone) != buff.BlueprintId ||
+                            zone.ContainsUnit(unit) || !zone.ContainsPosition(remote.Position.ToUnityVector3())) continue;
+                        if (state.StillCurrent() == false) return null;
+                        _logger.LogInformation("Awaiting native zone entry. Unit={Unit} Effect={Effect} Damage={Damage} Expected={Expected}",
+                            remote.Id, buff.BlueprintId, unit.Damage, remote.Descriptor.Damage);
+                        UpdateUnitPosition(unit, remote.Position);
+                        pending.Add((unit, buff.BlueprintId));
+                        break;
+                    }
+                }
+            }
+            if (pending.Count == 0) return null;
+            return () =>
+            {
+                foreach (var (unit, effect) in pending)
+                    if (!unit.IsDisposed && unit.IsInGame &&
+                        !unit.Buffs.Enumerable.Any(b => b.Blueprint.AssetGuid.ToString() == effect))
+                        return $"zone/{unit.UniqueId}/{effect}";
+                return null;
+            };
+        }
+
+        private string PendingRoundConsequence(NetworkCombatState state)
+        {
+            foreach (var occurrence in state.Events)
+            {
+                var area = state.AreaEffects.FirstOrDefault(a => a.Id == occurrence.SourceId);
+                if (area == null) continue;
+                foreach (var id in occurrence.Targets)
+                {
+                    var unit = _gameStateLookupService.GetUnitEntity(id);
+                    if (unit == null) continue;
+                    var expected = state.Units.FirstOrDefault(u => u.Id == id);
+                    if (expected?.Descriptor?.State?.Prone?.Active == true && !unit.State.Prone.Active)
+                        return "prone/" + id;
+                    // The prone controller can finish one pass before native
+                    // disengagement. Wait only for outgoing edges absent on
+                    // the host. The caller bounds the wait and checks the turn.
+                    if (expected?.Descriptor?.State?.Prone?.Active == true &&
+                        expected.CombatState?.EngagedUnits is { Count: 0 } &&
+                        unit.CombatState.m_EngagedUnits.Count != 0 &&
+                        Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_PREPARE") == "1")
+                        return "disengage/" + id;
+                    if (area.UnitsInside.Contains(id) || expected != null || unit.HPLeft > 0) continue;
+                    var local = _gameStateLookupService.GetAreaEffect(area);
+                    if (local != null && !local.IsEnded &&
+                        (unit.IsInCombat || local.m_UnitsInside.Any(member => member.Reference.UniqueId == id)))
+                        return id;
+                }
+            }
+            return null;
         }
 
         public void RunTacticalUnitAttackCommand(NetworkTacticalUnitAttackCommand tacticalUnitAttackCommand)
@@ -445,10 +644,11 @@ namespace WOTRMultiplayer.Services.GameInteraction
 
         public void MoveUnit(NetworkUnitMoveTo unitMoveTo)
         {
-            _mainThreadAccessor.Post(() =>
+            (unitMoveTo.Schedule ?? _mainThreadAccessor.Post)(() =>
             {
                 try
                 {
+                    if (unitMoveTo.StillCurrent?.Invoke() == false) return;
                     var executor = _gameStateLookupService.GetUnitEntity(unitMoveTo.InitiatorUnitId);
                     if (executor == null)
                     {
@@ -536,13 +736,18 @@ namespace WOTRMultiplayer.Services.GameInteraction
             return tcs.Task;
         }
 
-        public Task KillUnitAndResetTurnAsync(NetworkPlayer player, string unitId)
+        public Task KillUnitAndResetTurnAsync(NetworkPlayer player, string unitId, Func<bool> beginReset)
         {
             var tcs = new TaskCompletionSource<bool>();
             _mainThreadAccessor.Post(() =>
             {
                 try
                 {
+                    if (!beginReset())
+                    {
+                        tcs.SetResult(false);
+                        return;
+                    }
                     KillUnit(player, unitId);
                     Game.Instance.TurnBasedCombatController.CurrentTurn?.End();
                     Game.Instance.TurnBasedCombatController.CurrentTurn?.Dispose();
@@ -645,10 +850,11 @@ namespace WOTRMultiplayer.Services.GameInteraction
 
         public void AttackUnit(NetworkUnitAttack attack)
         {
-            _mainThreadAccessor.Post(() =>
+            (attack.Schedule ?? _mainThreadAccessor.Post)(() =>
             {
                 try
                 {
+                    if (attack.StillCurrent?.Invoke() == false) return;
                     var executor = _gameStateLookupService.GetUnitEntity(attack.InitiatorUnitId);
                     if (executor == null)
                     {
@@ -689,7 +895,13 @@ namespace WOTRMultiplayer.Services.GameInteraction
             }
         }
 
-        public bool IsRiderActive()
+        public bool IsRiderActive() => IsEndingRiderActive(null);
+
+        internal static bool CanReleaseHands(string expected, string actual, bool mounted, bool ending,
+            bool running, bool empty, bool controlled) =>
+            expected != null && expected == actual && !mounted && ending && !running && empty && controlled;
+
+        public bool IsEndingRiderActive(string unitId)
         {
             try
             {
@@ -704,10 +916,18 @@ namespace WOTRMultiplayer.Services.GameInteraction
                     || Game.Instance.ProjectileController.HasLaunchedProjectile(rider, mount)
                     || Game.Instance.TurnBasedCombatController.CurrentTurn.IsMoving
                     || rider.Commands.HasAiCommand()
-                    || rider.AreHandsBusyWithAnimation
                     || mount != null && mount.Commands.HasAiCommand();
 
-                return isRiderActive;
+                if (isRiderActive || !rider.AreHandsBusyWithAnimation)
+                    return isRiderActive;
+                // An empty, locally ending player command can retain the view's
+                // hand guard until the network releases the very same turn.
+                var turn = Game.Instance.TurnBasedCombatController.CurrentTurn;
+                if (unitId == null || !CanReleaseHands(unitId, rider.UniqueId, mount != null, turn.IsEnding,
+                    turn.HasRunningCommands, rider.Commands.Empty, rider.IsDirectlyControllable))
+                    return true;
+                _logger.LogInformation("Ending player turn with only the hand animation pending. UnitId={UnitId}", unitId);
+                return false;
             }
             catch (Exception ex)
             {
@@ -850,12 +1070,15 @@ namespace WOTRMultiplayer.Services.GameInteraction
             return taskCompletion.Task;
         }
 
-        public void AddUnitsToCombat(List<string> units)
+        public void AddUnitsToCombat(List<string> units, Func<bool> isCurrent)
         {
             _mainThreadAccessor.Post(() =>
             {
                 foreach (var unitId in units)
                 {
+                    if (!isCurrent())
+                        return;
+
                     var unit = _gameStateLookupService.GetUnitEntity(unitId);
                     if (unit == null || unit.State.IsFinallyDead || unit.IsInCombat)
                     {
@@ -874,14 +1097,23 @@ namespace WOTRMultiplayer.Services.GameInteraction
             return units;
         }
 
-        public Task<bool> UpdateUnitsAsync(List<NetworkUnit> networkUnits, bool updatePosition)
+        public Task<bool> UpdateUnitsAsync(List<NetworkUnit> networkUnits, bool updatePosition, System.Func<bool> stillCurrent = null)
         {
             var taskCompletion = new TaskCompletionSource<bool>();
             _mainThreadAccessor.Post(() =>
             {
                 try
                 {
+                    if (stillCurrent?.Invoke() == false)
+                    {
+                        taskCompletion.SetResult(false);
+                        return;
+                    }
+                    var compare = MechanicalComparison.Enabled
+                        ? MechanicalComparison.Report(_logger, "turn end", new NetworkCombatState { Units = networkUnits },
+                            () => new NetworkCombatState { Units = GetUnitsInCombat() }) : null;
                     UpdateUnits(networkUnits, updatePosition);
+                    compare?.Invoke();
                     taskCompletion.SetResult(true);
                 }
                 catch (Exception ex)
@@ -930,7 +1162,7 @@ namespace WOTRMultiplayer.Services.GameInteraction
                         break;
                 }
 
-                var units = GetUnitsState([.. unitsInCombat.Values]);
+                var units = GetUnitsState([.. unitsInCombat.Values], includePitTimers: true);
                 return units;
 
             }
@@ -941,7 +1173,7 @@ namespace WOTRMultiplayer.Services.GameInteraction
             }
         }
 
-        private List<NetworkUnit> GetUnitsState(List<UnitEntityData> unitEntities)
+        private List<NetworkUnit> GetUnitsState(List<UnitEntityData> unitEntities, bool includePitTimers = false)
         {
             var units = new List<NetworkUnit>();
             foreach (var unitEntity in unitEntities)
@@ -959,6 +1191,8 @@ namespace WOTRMultiplayer.Services.GameInteraction
                     UnitPartTacticalCombat = _mapper.Map<NetworkUnitPartTacticalCombat>(unitEntity.Get<UnitPartTacticalCombat>())
                 };
 
+                if (includePitTimers)
+                    PitFloorClock.Capture(unitEntity, unit);
                 units.Add(unit);
             }
 
@@ -999,36 +1233,98 @@ namespace WOTRMultiplayer.Services.GameInteraction
                     continue;
                 }
 
-                if (localAreaEffect.View == null)
-                {
-                    _logger.LogWarning("Skipping update for an area effect without view. Id={Id}", areaEffect.Id, areaEffect.Name);
-                    continue;
-                }
-
-                var units = areaEffect.UnitsInside
-                    .Select(x => new AreaEffectEntityData.UnitInfo
-                    {
-                        Reference = _gameStateLookupService.GetUnitEntity(x),
-                        InsideThisTick = true
-                    })
-                    .ToList();
-                localAreaEffect.m_UnitsInside = units;
-
-                var position = areaEffect.Position.ToUnityVector3();
-                localAreaEffect.View.transform.position = position;
-                localAreaEffect.m_Position = position;
-
-                localAreaEffect.UpdateViewAndUnits();
-                _logger.LogDebug("Area effect has been updated. Id={Id}, Name={Name}, Position={Position}, UnitsInside={UnitsInside}", localAreaEffect.UniqueId, localAreaEffect.Blueprint.name, localAreaEffect.Position, localAreaEffect.m_UnitsInside.Select(x => x.Reference.UniqueId));
+                UpdateAreaEffect(areaEffect, localAreaEffect);
             }
         }
 
-        private void TriggerAreaEffects(List<NetworkAreaEffect> triggeredAreaEffects)
+        internal static void ApplyAreaMembership(AreaEffectEntityData area, IEnumerable<UnitEntityData> units, bool preserve)
+        {
+            // The wire list establishes membership and order only. Movement credit
+            // belongs to the uninterrupted local entity, never a replacement with its ID.
+            var next = new List<AreaEffectEntityData.UnitInfo>();
+            foreach (var unit in units)
+            {
+                var info = new AreaEffectEntityData.UnitInfo { Reference = unit, InsideThisTick = true };
+                if (preserve && area.m_UnitsInside != null)
+                {
+                    foreach (var old in area.m_UnitsInside)
+                    {
+                        // UnitReference.Value can rebind a disposed proxy by ID.
+                        var proxy = old.Reference.m_Proxy;
+                        if (proxy == null || proxy.IsDisposed || !ReferenceEquals(proxy.Entity, unit)) continue;
+                        info.MoveDistance = old.MoveDistance;
+                        break;
+                    }
+                }
+                next.Add(info);
+            }
+            area.m_UnitsInside = next;
+        }
+
+        private void UpdateAreaEffect(NetworkAreaEffect areaEffect, AreaEffectEntityData localAreaEffect)
+        {
+            if (localAreaEffect.View == null)
+            {
+                _logger.LogWarning("Skipping update for an area effect without view. Id={Id}", areaEffect.Id, areaEffect.Name);
+                return;
+            }
+
+            ApplyAreaMembership(localAreaEffect, areaEffect.UnitsInside
+                .Select(id => _gameStateLookupService.GetUnitEntity(id)).Where(unit => unit != null),
+                Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_AREA_MOVEMENT") == "1");
+
+            var position = areaEffect.Position.ToUnityVector3();
+            localAreaEffect.View.transform.position = position;
+            localAreaEffect.m_Position = position;
+
+            localAreaEffect.UpdateViewAndUnits();
+            _logger.LogDebug("Area effect has been updated. Id={Id}, Name={Name}, Position={Position}, UnitsInside={UnitsInside}", localAreaEffect.UniqueId, localAreaEffect.Blueprint.name, localAreaEffect.Position, localAreaEffect.m_UnitsInside.Select(x => x.Reference.UniqueId));
+        }
+
+        // Post-round health can suppress a threshold crossing when the same
+        // damage runs locally afterward. Never split a mixed replay batch.
+        internal static HashSet<string> OpeningRecipients(List<NetworkAreaEffect> snapshot, List<NetworkAreaEffect> triggered,
+            Func<NetworkAreaEffect, bool> available)
+        {
+            var recipients = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var effect in triggered)
+            {
+                if (string.IsNullOrEmpty(effect.Id) || !available(effect)) continue;
+                var area = snapshot.FirstOrDefault(a => a?.Type == NetworkAreaEffectType.Common &&
+                    string.Equals(a.Id, effect.Id, StringComparison.OrdinalIgnoreCase));
+                if (area?.UnitsInside != null) recipients.UnionWith(area.UnitsInside);
+            }
+            return recipients;
+        }
+
+        internal static bool HasPendingDamage(HashSet<string> recipients, string unit, int local, int expected) =>
+            expected > local && !string.IsNullOrEmpty(unit) && recipients?.Contains(unit) == true;
+
+        internal static bool DeferOpeningHealth(NetworkCombatState state, List<NetworkAreaEffect> effects, bool full, bool enabled) =>
+            full && ReplayCommonFirst(state, effects, false, enabled);
+
+        internal static bool ReplayCommonFirst(NetworkCombatState state, List<NetworkAreaEffect> effects, bool full, bool enabled) =>
+            enabled && !full && state.StillCurrent != null && state.Events.Count == 0 &&
+            effects is { Count: > 0 } && effects.All(e => e?.Type == NetworkAreaEffectType.Common);
+
+        internal static bool ApplyRoundAndSnapshot(bool first, Func<bool> current, System.Action rounds, System.Action snapshot)
+        {
+            if (current?.Invoke() == false) return false;
+            if (first) rounds();
+            else snapshot();
+            if (current?.Invoke() == false) return false;
+            if (first) snapshot();
+            else rounds();
+            return true;
+        }
+
+        private void TriggerAreaEffects(List<NetworkAreaEffect> triggeredAreaEffects, Func<bool> current)
         {
             _logger.LogInformation("Triggering area effects. AreaEffects={AreaEffects}", triggeredAreaEffects);
 
             foreach (var triggered in triggeredAreaEffects)
             {
+                if (current?.Invoke() == false) return;
                 var areaEffect = _gameStateLookupService.GetAreaEffect(triggered);
                 if (areaEffect == null)
                 {
@@ -1143,6 +1439,7 @@ namespace WOTRMultiplayer.Services.GameInteraction
             var unitCombatState = combatUnit.CombatState;
             var state = new NetworkUnitCombatState
             {
+                OpportunityCount = unitCombatState.AttackOfOpportunityCount,
                 EngagedUnits = [.. unitCombatState.m_EngagedUnits.Select(CreateUnitEngagement)],
                 EngagedBy = [.. unitCombatState.m_EngagedBy.Select(CreateUnitEngagement)]
             };
@@ -1156,26 +1453,44 @@ namespace WOTRMultiplayer.Services.GameInteraction
             var unitEngagement = new NetworkUnitEngagement
             {
                 UnitId = engagement.Key.UniqueId,
-                Rounds = (int)Math.Round(engagementTime.TotalSeconds / 6f)
+                Rounds = (int)Math.Round(engagementTime.TotalSeconds / 6f),
+                AgeTicks = Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_CLOCK") == "1"
+                    ? engagementTime.Ticks : null
             };
 
             return unitEngagement;
         }
 
-        private void UpdateCombatState(NetworkCombatState networkCombatState, bool requiresFullUpdate)
+        internal void UpdateCombatState(NetworkCombatState networkCombatState, bool requiresFullUpdate,
+            List<(UnitEntityData unit, NetworkUnit remote)> pendingHealth = null, HashSet<string> recipients = null)
         {
             try
             {
-                var unitsToUpdate = networkCombatState.Units.ToDictionary(x => x, x => _gameStateLookupService.GetUnitEntity(x.Id));
-                foreach (var (networkUnit, unit) in unitsToUpdate)
+                // Resolve before applying the snapshot so both engagement passes use
+                // exactly the same locally available units as the state update.
+                var unitsToUpdate = new Dictionary<NetworkUnit, UnitEntityData>();
+                foreach (var networkUnit in networkCombatState.Units)
                 {
+                    var unit = _gameStateLookupService.GetUnitEntity(networkUnit.Id);
                     if (unit == null)
                     {
-                        _logger.LogError("Unable to update combat state for missing unit. UnitId={UnitId}", networkUnit.Id);
+                        _logger.LogWarning("Skipping missing combat unit. UnitId={UnitId}, Round={Round}", networkUnit.Id, networkCombatState.RoundNumber);
                         continue;
                     }
+                    unitsToUpdate.Add(networkUnit, unit);
+                }
 
-                    UpdateUnit(unit, networkUnit, updatePosition: true);
+                foreach (var (networkUnit, unit) in unitsToUpdate)
+                {
+                    bool defer = pendingHealth != null && HasPendingDamage(recipients, networkUnit.Id,
+                        unit.Damage, networkUnit.Descriptor.Damage);
+                    if (defer)
+                    {
+                        _logger.LogInformation("Deferring opening health. Unit={Unit} Local={Local} Expected={Expected}",
+                            networkUnit.Id, unit.Damage, networkUnit.Descriptor.Damage);
+                        pendingHealth.Add((unit, networkUnit));
+                    }
+                    UpdateUnit(unit, networkUnit, updatePosition: true, deferHealth: defer);
                     UpdateUnitCombatState(unit, networkUnit.CombatState);
 
                     if (!requiresFullUpdate)
@@ -1207,16 +1522,19 @@ namespace WOTRMultiplayer.Services.GameInteraction
             unit.CombatState.NotSurprised = combatState.NotSurprised;
         }
 
-        private void UpdateUnit(UnitEntityData unit, NetworkUnit remoteUnit, bool updatePosition)
+        private void UpdateUnit(UnitEntityData unit, NetworkUnit remoteUnit, bool updatePosition, bool deferHealth = false)
         {
             if (unit == null || remoteUnit == null)
             {
-                _logger.LogWarning("Unable to update missing unit. UnitId={UnitId}, NetworkUnitId={NetworkUnitId}", unit.UniqueId, remoteUnit.Id);
+                _logger.LogWarning("Unable to update missing unit. UnitId={UnitId}, NetworkUnitId={NetworkUnitId}", unit?.UniqueId, remoteUnit?.Id);
                 return;
             }
 
+            if (remoteUnit.PitFloorId != null)
+                PitFloorClock.Apply(unit, remoteUnit, _logger);
+
             UpdateUnitParts(unit, remoteUnit);
-            UpdateUnitHealth(unit, remoteUnit);
+            if (!deferHealth) UpdateUnitHealth(unit, remoteUnit);
             UpdateUnitState(unit, remoteUnit.Descriptor.State);
 
             if (updatePosition)
@@ -1279,6 +1597,7 @@ namespace WOTRMultiplayer.Services.GameInteraction
                 ApplySpeedLimitInCombat = networkUnitMoveTo.ApplySpeedLimitInCombat
             };
             SetCommandPath(networkUnitMoveTo.VectorPath, command);
+            var attack = AttackTrace.BeforeMove(executorUnit, networkUnitMoveTo.AttackMode);
             SetTurnMovementLimit(networkUnitMoveTo.MovementLimit, executorUnit);
 
             var turn = Game.Instance.TurnBasedCombatController.CurrentTurn;
@@ -1287,7 +1606,11 @@ namespace WOTRMultiplayer.Services.GameInteraction
                 turn.m_AttackMode = (TurnController.AttackMode)Enum.Parse(typeof(TurnController.AttackMode), networkUnitMoveTo.AttackMode);
             }
 
+            if (attack != null)
+                AttackTrace.RecordMove(executorUnit, attack, "configured", networkUnitMoveTo.AttackMode);
             executorUnit.Commands.Run(command);
+            if (attack != null)
+                AttackTrace.RecordMove(executorUnit, attack, "applied", networkUnitMoveTo.AttackMode);
             _logger.LogInformation("Unit MoveTo command has been initiated. UnitId={UnitId}, Destination={Destination}, Path={Path}, MovementLimit={MovementLimit}",
                 networkUnitMoveTo.InitiatorUnitId, networkUnitMoveTo.Destination, networkUnitMoveTo.VectorPath, networkUnitMoveTo.MovementLimit);
         }
@@ -1446,6 +1769,15 @@ namespace WOTRMultiplayer.Services.GameInteraction
             return wrapper;
         }
 
+        internal static void ResetEngagements(UnitCombatState state, bool preserveHistory)
+        {
+            state.m_EngagedBy.Clear();
+            state.m_EngagedUnits.Clear();
+            // This is the native record of already accepted disengagement
+            // attacks. TurnController.Prepare owns its turn-based reset.
+            if (!preserveHistory) state.DisengageAttackTargets.Clear();
+        }
+
         private void UpdateEngagements(Dictionary<NetworkUnit, UnitEntityData> unitsToUpdate)
         {
             // engagement is configured for units pair so we need to clear existing lists before syncing
@@ -1458,12 +1790,10 @@ namespace WOTRMultiplayer.Services.GameInteraction
                 AddUnitToEngagementReset(networkUnit.CombatState?.EngagedUnits.Select(x => x.UnitId).ToList() ?? [], engagedUnits);
             }
 
+            var preserveHistory = Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_DISENGAGE") == "1" &&
+                TurnBased.Controllers.CombatController.IsInTurnBasedCombat();
             foreach (var (_, unitToClear) in engagedUnits)
-            {
-                unitToClear.CombatState.m_EngagedBy.Clear();
-                unitToClear.CombatState.m_EngagedUnits.Clear();
-                unitToClear.CombatState.DisengageAttackTargets.Clear();
-            }
+                ResetEngagements(unitToClear.CombatState, preserveHistory);
 
             foreach (var (networkUnit, unit) in unitsToUpdate)
             {
@@ -1478,7 +1808,8 @@ namespace WOTRMultiplayer.Services.GameInteraction
 
                     unit.CombatState.Engage(engageTarget);
                     // overriding engagement time to make sure it doesn't provoke opportunity attacks
-                    var engageTime = Game.Instance.TimeController.GameTime - engagement.Rounds.Seconds();
+                    var engageTime = engagement.StartAt(Game.Instance.TimeController.GameTime,
+                        Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_CLOCK") == "1");
                     unit.CombatState.m_EngagedUnits[engageTarget] = engageTime;
                     engageTarget.CombatState.m_EngagedBy[unit] = engageTime;
                 }

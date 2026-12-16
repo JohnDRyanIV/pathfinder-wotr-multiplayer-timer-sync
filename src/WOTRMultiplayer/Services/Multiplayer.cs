@@ -2847,8 +2847,8 @@ namespace WOTRMultiplayer.Services
             }
         }
 
-        public void RegisterTeslaCast(object context, string evaluator, string spell)
-            => _multiplayerActorAccessor.Current?.RegisterTeslaCast(context, evaluator, spell);
+        public void RegisterEnvironmentalCast(object context, string evaluator, string spell)
+            => _multiplayerActorAccessor.Current?.RegisterEnvironmentalCast(context, evaluator, spell);
 
         public (int Index, long Sequence)? SelectEnvironmentalTrack(string id, int count)
             => _multiplayerActorAccessor.Current?.SelectEnvironmentalTrack(id, count);
@@ -2892,6 +2892,14 @@ namespace WOTRMultiplayer.Services
             }
         }
 
+
+        public bool IsTurnAccelerated => _multiplayerActorAccessor.Current?.IsTurnAccelerated == true;
+
+        public NetworkCombatTurn AttackTurn => _multiplayerActorAccessor.Current?.AttackTurn;
+
+        public void RequestTurnSpeedUp() => _multiplayerActorAccessor.Current?.RequestTurnSpeedUp();
+
+        public void StopTurnSpeedUp() => _multiplayerActorAccessor.Current?.StopTurnSpeedUp();
 
         public void OnTacticalCombatAccelerationChanged(bool isAccelerated)
         {

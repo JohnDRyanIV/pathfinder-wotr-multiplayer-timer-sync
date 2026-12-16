@@ -12,6 +12,9 @@ namespace WOTRMultiplayer.Networking.Messages.Game
         [ProtoMember(1)]
         public NetworkCombatState CombatState { get; set; }
 
+        [ProtoMember(3)]
+        public MechanicalBatch Mechanics { get; set; }
+
         [ProtoMember(2)]
         [LogMe]
         public List<NetworkAreaEffect> TriggeredAreaEffects { get; set; } = [];

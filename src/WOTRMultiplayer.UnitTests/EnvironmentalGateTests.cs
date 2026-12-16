@@ -1,6 +1,9 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection.Emit;
+using System.Runtime.Serialization;
+using Kingmaker.Blueprints;
+using Kingmaker.Designers.EventConditionActionSystem.Actions;
 using HarmonyLib;
 using Kingmaker.AreaLogic.Cutscenes;
 using NUnit.Framework;
@@ -56,6 +59,35 @@ namespace WOTRMultiplayer.UnitTests
                 var result = loaded.SelectTrack(Left, count, random);
                 Assert.That(result, Is.EqualTo(peer.SelectTrack(Left, count, fresh)));
                 Assert.That(result.Index, Is.InRange(0, count - 1));
+            }
+        }
+
+        [TestCase("a5768091c2b82fb468af2c595271c446")] // Wedding
+        [TestCase("02670f182f1018046bb7c97a79b7f54a")] // Drezen
+        [TestCase("94b16b6932704515b5697fc00a7c6766")] // Gray Garrison
+        [TestCase("90fe21742e9d4ec7a270747d440ec632")] // Scroll
+        [TestCase("ca5bb1659f1f40f683076dc28c63b92d")] // Sithhud
+        public void CopiedActionsAreScopedToCommandAndOnlyInsideTrapScene(string sceneId)
+        {
+            T Empty<T>() => (T)FormatterServices.GetUninitializedObject(typeof(T));
+            var scene = Empty<Cutscene>();
+            scene.AssetGuid = BlueprintGuid.Parse(sceneId);
+            var player = Empty<CutscenePlayerData>();
+            AccessTools.Field(typeof(CutscenePlayerData), "m_Cutscene").SetValue(player, scene);
+            var command = Empty<CommandAction>();
+            var action = Empty<TrapCastSpell>();
+            action.name = "shared";
+            AccessTools.Property(typeof(TrapCastSpell), "Owner").SetValue(action, command);
+            Assert.That(CutscenePatches.TrapActionId(action), Is.Null);
+            using (CommandAction.PlayerData.Request().Setup(player))
+            {
+                command.AssetGuid = BlueprintGuid.Parse("33439f7302364c99820b8679dd4384e1");
+                var first = CutscenePatches.TrapActionId(action);
+                Assert.That(first, Does.Contain(sceneId));
+                command.AssetGuid = BlueprintGuid.Parse("e4974d4f80794f36bf209c979959e6c7");
+                Assert.That(CutscenePatches.TrapActionId(action), Is.Not.EqualTo(first));
+                scene.AssetGuid = default;
+                Assert.That(CutscenePatches.TrapActionId(action), Is.Null);
             }
         }
 

@@ -21,6 +21,10 @@ namespace WOTRMultiplayer.Entities
         /// </summary>
         public int SessionSeed { get; set; }
 
+        internal ExitTimeline Timeline { get; set; }
+
+        internal ExitCompletion LastExit { get; set; }
+
         // High bits identify the session. Only the host advances the low bits.
         internal long AreaInstance { get; set; }
 

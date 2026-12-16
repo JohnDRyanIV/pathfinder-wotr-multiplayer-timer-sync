@@ -7,6 +7,7 @@ using Kingmaker.Blueprints;
 using Kingmaker.Blueprints.Root;
 using Kingmaker.Designers;
 using Kingmaker.EntitySystem.Entities;
+using Kingmaker.UnitLogic;
 using Kingmaker.UnitLogic.Abilities;
 using Kingmaker.UnitLogic.Buffs;
 using Kingmaker.UnitLogic.Buffs.Blueprints;
@@ -18,6 +19,7 @@ using WOTRMultiplayer.Abstractions.GameInteraction.CombatLog;
 using WOTRMultiplayer.Config.Mapping;
 using WOTRMultiplayer.Entities.Units;
 using WOTRMultiplayer.Extensions;
+using WOTRMultiplayer.HarmonyPatches.Combat;
 
 namespace WOTRMultiplayer.Services.GameInteraction
 {
@@ -37,6 +39,8 @@ namespace WOTRMultiplayer.Services.GameInteraction
                 ]
             },
         };
+
+        private static readonly bool TraceStacks = Environment.GetEnvironmentVariable("WOTR_TRACE_STACKS") == "1";
 
         private TimeSpan BuffBaseTime => Game.Instance.TimeController.GameTime;
 
@@ -60,6 +64,7 @@ namespace WOTRMultiplayer.Services.GameInteraction
                 Buffs = _mapper.Map<List<NetworkBuff>>(syncableBuffs, x => x.Items[GameProfile.BuffBaseTimeItem] = BuffBaseTime),
                 NegativeLevels = _mapper.Map<List<NetworkUnitNegativeLevelsData>>(unit.Get<UnitPartNegativeLevels>()?.m_LevelsData ?? [], x => x.Items[GameProfile.BuffBaseTimeItem] = BuffBaseTime)
             };
+            SpiderTrace.Snapshot(unit, collection);
             return collection;
         }
 
@@ -68,11 +73,12 @@ namespace WOTRMultiplayer.Services.GameInteraction
             var buffBaseTime = BuffBaseTime;
             var localUnitBuffs = GetSyncableUnitBuffs(unit);
             var remoteUnitBuffs = unitBuffCollection.Buffs.ToList();
+            var matches = MatchInstances(localUnitBuffs, remoteUnitBuffs);
 
             for (int i = remoteUnitBuffs.Count - 1; i >= 0; i--)
             {
                 var networkBuff = remoteUnitBuffs[i];
-                var buff = localUnitBuffs.FirstOrDefault(x => (string.Equals(x.UniqueId, networkBuff.Id, StringComparison.OrdinalIgnoreCase) || string.Equals(x.Blueprint.AssetGuid.ToString(), networkBuff.BlueprintId, StringComparison.OrdinalIgnoreCase)));
+                var buff = matches[i];
 
                 if (buff == null)
                 {
@@ -80,9 +86,15 @@ namespace WOTRMultiplayer.Services.GameInteraction
                     continue;
                 }
 
+                SpiderTrace.Record(unit, "sync-before", buff, networkBuff);
+                var before = TraceStacks ? buff.TimeLeft : default;
                 UpdateExistingUnitBuff(unit, buff, buffBaseTime, networkBuff);
-                remoteUnitBuffs.Remove(networkBuff);
-                localUnitBuffs.Remove(buff);
+                if (TraceStacks && unitBuffCollection.Buffs.Any(other => other != networkBuff &&
+                    string.Equals(other.BlueprintId, networkBuff.BlueprintId, StringComparison.OrdinalIgnoreCase)))
+                    _logger.LogInformation("Stack sync Unit={Unit} Buff={Buff} HostId={HostId} LocalId={LocalId} HostTime={HostTime} Before={Before} After={After}",
+                        unit.UniqueId, networkBuff.BlueprintId, networkBuff.Id, buff.UniqueId, networkBuff.TimeLeft, before, buff.TimeLeft);
+                SpiderTrace.Record(unit, "sync-after", buff, networkBuff);
+                remoteUnitBuffs.RemoveAt(i);
             }
 
             RemoveUnitBuffs(unit, localUnitBuffs);
@@ -93,6 +105,48 @@ namespace WOTRMultiplayer.Services.GameInteraction
 
             unit.Buffs.UpdateNextEvent();
             _logger.LogDebug("Unit buffs have been updated. UnitId={UnitId}", unit.UniqueId);
+        }
+
+        private enum MatchBy { Id, UnchangedStack, CasterAndLifetime, Caster, Blueprint }
+
+        // Reserve IDs first. When IDs were regenerated, prefer an unchanged stack
+        // over overwriting another instance from the same caster. Compare before
+        // applying any durations. Time alone is never an identity.
+        private static Buff[] MatchInstances(List<Buff> remaining, List<NetworkBuff> remote)
+        {
+            var matches = new Buff[remote.Count];
+            var comparer = StringComparer.OrdinalIgnoreCase;
+            for (var pass = MatchBy.Id; pass <= MatchBy.Blueprint && remaining.Count != 0; pass++)
+            {
+                for (int i = 0; i < remote.Count; i++)
+                {
+                    if (matches[i] != null) continue;
+                    var requested = remote[i];
+                    for (int j = 0; j < remaining.Count; j++)
+                    {
+                        var candidate = remaining[j];
+                        if (pass == MatchBy.Id && (string.IsNullOrEmpty(requested.Id) ||
+                            !comparer.Equals(candidate.UniqueId, requested.Id)))
+                            continue;
+                        if (!comparer.Equals(candidate.Blueprint.AssetGuid.ToString(), requested.BlueprintId))
+                            continue;
+                        if (pass is not (MatchBy.Id or MatchBy.Blueprint) && (string.IsNullOrEmpty(requested.CasterId) ||
+                            !comparer.Equals(candidate.Context?.MaybeCaster?.UniqueId, requested.CasterId)))
+                            continue;
+                        if (pass is MatchBy.UnchangedStack or MatchBy.CasterAndLifetime &&
+                            candidate.IsPermanent != requested.IsPermanent)
+                            continue;
+                        if (pass == MatchBy.UnchangedStack &&
+                            (candidate.Rank != requested.Rank || candidate.TimeLeft != requested.TimeLeft))
+                            continue;
+
+                        matches[i] = candidate;
+                        remaining.RemoveAt(j);
+                        break;
+                    }
+                }
+            }
+            return matches;
         }
 
         private void UpdateNegativeLevels(UnitEntityData unit, List<NetworkUnitNegativeLevelsData> negativeLevels)
@@ -116,7 +170,8 @@ namespace WOTRMultiplayer.Services.GameInteraction
                     continue;
                 }
 
-                var caster = _gameStateLookupService.GetUnitEntity(buffToAdd.CasterId) ?? unit;
+                var caster = string.IsNullOrEmpty(buffToAdd.CasterId) ? unit :
+                    _gameStateLookupService.GetUnitEntity(buffToAdd.CasterId);
                 var buff = ResourcesLibrary.TryGetBlueprint<BlueprintBuff>(buffToAdd.BlueprintId);
                 if (buff == null)
                 {
@@ -124,13 +179,26 @@ namespace WOTRMultiplayer.Services.GameInteraction
                     continue;
                 }
 
-                RemoveExclusiveChainedBuffs(unit, buff.AssetGuid.ToString(), chainedBuffs);
-
                 MechanicsContext parent = GetBuffParentContext(unit, buffToAdd);
-                var context = new MechanicsContext(caster, unit, buff, parent);
+                if (caster == null || (buffToAdd.SourceAbility != null && (parent == null || parent.MaybeCaster != caster)))
+                {
+                    _logger.LogWarning("Unresolved buff source. UnitId={UnitId}, BlueprintId={BlueprintId}, CasterId={CasterId}",
+                        unit.UniqueId, buffToAdd.BlueprintId, buffToAdd.CasterId);
+                    continue;
+                }
 
-                var duration = buffToAdd.IsPermanent ? TimeSpan.MaxValue : buffToAdd.TimeLeft;
-                var newBuff = unit.Buffs.AddBuff(buff, context, duration);
+                RemoveExclusiveChainedBuffs(unit, buff.AssetGuid.ToString(), chainedBuffs);
+                // The parent overload clones the supplied context for this buff.
+                // Supplying a context for the buff itself trips CheckMechanicsContextLoop.
+                TimeSpan? duration = buffToAdd.IsPermanent ? null : buffToAdd.TimeLeft;
+                var newBuff = parent == null ? unit.Buffs.AddBuff(buff, caster, duration)
+                    : unit.Buffs.AddBuff(buff, parent, duration);
+                if (newBuff == null)
+                {
+                    _logger.LogWarning("Buff application rejected. UnitId={UnitId}, BlueprintId={BlueprintId}, Id={Id}",
+                        unit.UniqueId, buffToAdd.BlueprintId, buffToAdd.Id);
+                    continue;
+                }
                 newBuff.NextTickTime = buffToAdd.NextTickTime == TimeSpan.MaxValue ? TimeSpan.MaxValue : buffBaseTime.SafeAdd(buffToAdd.NextTickTime);
                 if (buffToAdd.Rank > 0 && newBuff.Rank != buffToAdd.Rank)
                 {
@@ -190,7 +258,7 @@ namespace WOTRMultiplayer.Services.GameInteraction
                 }
 
                 removedBuffs.Add(buffToRemove.NameForAcronym);
-                GameHelper.RemoveBuff(unit, buffToRemove.Blueprint);
+                unit.RemoveFact(buffToRemove);
                 _logger.LogInformation("Buff has been removed. UnitId={UnitId}, Id={Id}, Name={Name}", unit.UniqueId, buffToRemove.UniqueId, buffToRemove.NameForAcronym);
 
                 RemoveExclusiveChainedBuffs(unit, buffToRemove.Blueprint.AssetGuid.ToString());
@@ -206,9 +274,22 @@ namespace WOTRMultiplayer.Services.GameInteraction
         {
             try
             {
+                if (buff.IsPermanent != networkBuff.IsPermanent || (!buff.IsPermanent && networkBuff.TimeLeft == TimeSpan.MaxValue))
+                {
+                    _logger.LogWarning("Incompatible buff lifetime. UnitId={UnitId}, BlueprintId={BlueprintId}, HostId={HostId}, LocalId={LocalId}",
+                        unit.UniqueId, networkBuff.BlueprintId, networkBuff.Id, buff.UniqueId);
+                    return;
+                }
                 if (!buff.IsPermanent)
                 {
-                    buff.SetDuration(networkBuff.TimeLeft);
+                    var duration = networkBuff.OverdueTicks.HasValue &&
+                        Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_OVERDUE") == "1"
+                        ? networkBuff.ExistingDuration(buff.UniqueId, buff.Context?.MaybeCaster?.UniqueId,
+                            buff.TimeLeft, buffBaseTime)
+                        : networkBuff.TimeLeft;
+                    if (duration < TimeSpan.Zero && duration != networkBuff.TimeLeft)
+                        _logger.LogInformation("Preserving overdue buff. Id={Id} AgeTicks={Ticks}", buff.UniqueId, -duration.Ticks);
+                    buff.SetDuration(duration);
                     if (!buff.Hidden && buff.Rank != networkBuff.Rank)
                     {
                         buff.SetRank(networkBuff.Rank);

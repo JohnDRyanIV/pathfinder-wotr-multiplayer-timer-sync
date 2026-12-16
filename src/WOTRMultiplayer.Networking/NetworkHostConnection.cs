@@ -1,7 +1,6 @@
 ﻿using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Net;
-using System.Threading;
 using Microsoft.Extensions.Logging;
 using WOTRMultiplayer.Logging.Extensions;
 using WOTRMultiplayer.Networking.Abstractions;
@@ -17,9 +16,13 @@ namespace WOTRMultiplayer.Networking
     public class NetworkHostConnection : NetworkConnectionBase, INetworkHostConnection
     {
         private readonly INetworkServer _networkServer;
-        private int _nextClientId = 0;
-        private readonly ConcurrentDictionary<long, ClientConnection> _playerToClient = [];
-        private readonly ConcurrentDictionary<NetworkChannelType, ConcurrentDictionary<long, long>> _clientToPlayer = [];
+        // These two views of the same registration must change together. Never
+        // enter the actor or call a transport while holding the registration lock.
+        private readonly object _registrations = new();
+        private int _nextClientId;
+        private int _resets;
+        private readonly Dictionary<long, ClientConnection> _playerToClient = [];
+        private readonly Dictionary<(NetworkChannelType Channel, long Client), long> _clientToPlayer = [];
 
         public Action<long> OnPlayerDisconnected { get; set; }
 
@@ -56,12 +59,23 @@ namespace WOTRMultiplayer.Networking
 
         public override void Reset()
         {
-            base.Reset();
-
-            _nextClientId = 0;
-            _playerToClient.Clear();
-            _clientToPlayer.Clear();
-            _networkServer.Reset();
+            lock (_registrations)
+            {
+                _resets++;
+                _nextClientId = 0;
+                _playerToClient.Clear();
+                _clientToPlayer.Clear();
+            }
+            try
+            {
+                base.Reset();
+                _networkServer.Reset();
+            }
+            finally
+            {
+                lock (_registrations)
+                    _resets--;
+            }
         }
 
         public void Send(long playerId, object message)
@@ -127,6 +141,14 @@ namespace WOTRMultiplayer.Networking
 
         protected override void OnMessageReceived(NetworkMessageMetadata networkMessageMetadata)
         {
+            lock (_registrations)
+            {
+                if (_resets != 0 || !_clientToPlayer.TryGetValue(
+                    (networkMessageMetadata.ChannelType, networkMessageMetadata.ClientId), out var playerId))
+                    return;
+                networkMessageMetadata.PlayerId = playerId;
+            }
+
             if (networkMessageMetadata.Message is IForwardableMessage)
             {
                 try
@@ -138,14 +160,6 @@ namespace WOTRMultiplayer.Networking
                     Logger.LogError(ex, "Error while forwarding message. ChannelType={ChannelType}, ClientId={ClientId}, MessageType={MessageType}", networkMessageMetadata.ChannelType, networkMessageMetadata.ClientId, networkMessageMetadata.Message.GetType().Name);
                 }
             }
-
-            if (!TryGetPlayerInfo(networkMessageMetadata.ChannelType, networkMessageMetadata.ClientId, out var playerId))
-            {
-                Logger.LogError("Unable to find player id for specified client. ChannelType={ChannelType}, ClientId={ClientId}", networkMessageMetadata.ChannelType, networkMessageMetadata.ClientId);
-                return;
-            }
-
-            networkMessageMetadata.PlayerId = playerId;
 
             base.OnMessageReceived(networkMessageMetadata);
         }
@@ -183,7 +197,10 @@ namespace WOTRMultiplayer.Networking
 
         private bool TryGetChannelInfo(long playerId, out NetworkChannelType? channel, out long? clientId)
         {
-            if (!_playerToClient.TryGetValue(playerId, out var connection))
+            ClientConnection connection;
+            lock (_registrations)
+                _playerToClient.TryGetValue(playerId, out connection);
+            if (connection == null)
             {
                 channel = default;
                 clientId = default;
@@ -195,69 +212,33 @@ namespace WOTRMultiplayer.Networking
             return true;
         }
 
-        private bool TryGetPlayerInfo(NetworkChannelType channelType, long clientId, out long playerId)
-        {
-            if (!_clientToPlayer.TryGetValue(channelType, out var channel))
-            {
-                playerId = default;
-                return false;
-            }
-
-            if (!channel.TryGetValue(clientId, out var player))
-            {
-                playerId = default;
-                return false;
-            }
-
-            playerId = player;
-            return true;
-        }
-
         private void OnClientDisconnected(NetworkChannelType channelType, long clientId)
         {
-            if (!TryGetPlayerInfo(channelType, clientId, out var playerId))
+            long playerId;
+            lock (_registrations)
             {
-                Logger.LogWarning("Disconnected player has not been registered yet. Channel={Channel}, ChannelClientId={ChannelClientId}", channelType, clientId);
-                return;
+                var key = (channelType, clientId);
+                if (!_clientToPlayer.TryGetValue(key, out playerId))
+                    return;
+                _clientToPlayer.Remove(key);
+                _playerToClient.Remove(playerId);
             }
-
-            CleanupDisconnectedClient(channelType, clientId, playerId);
 
             Logger.LogInformation("Player has been disconnected. Channel={Channel}, ChannelClientId={ChannelClientId}, PlayerId={PlayerId}", channelType, clientId, playerId);
             OnPlayerDisconnected?.Invoke(playerId);
         }
 
-        private void CleanupDisconnectedClient(NetworkChannelType channelType, long clientId, long playerId)
-        {
-            if (!_playerToClient.TryRemove(playerId, out _))
-            {
-                Logger.LogError("Unable to cleanup player to client info. Channel={Channel}, ChannelClientId={ChannelClientId}, PlayerId={PlayerId}", channelType, clientId, playerId);
-            }
-
-            var channel = GetChannel(channelType);
-            if (!channel.TryRemove(clientId, out _))
-            {
-                Logger.LogError("Unable to cleanup channel info. Channel={Channel}, ChannelClientId={ChannelClientId}, PlayerId={PlayerId}", channelType, clientId, playerId);
-            }
-        }
-
-        private ConcurrentDictionary<long, long> GetChannel(NetworkChannelType channelType)
-        {
-            var channel = _clientToPlayer.GetOrAdd(channelType, []);
-            return channel;
-        }
-
         private void OnClientConnected(NetworkChannelType channelType, long clientId)
         {
-            var playerId = Interlocked.Increment(ref _nextClientId);
-            var connection = new ClientConnection { ChannelType = channelType, ClientId = clientId };
-            _playerToClient.TryAdd(playerId, connection);
-
-            var channel = GetChannel(channelType);
-            if (!channel.TryAdd(clientId, playerId))
+            long playerId;
+            lock (_registrations)
             {
-                Logger.LogError("Duplicate client. Channel={Channel}, ClientId={ClientId}", channelType, clientId);
-                return;
+                var key = (channelType, clientId);
+                if (_resets != 0 || _clientToPlayer.ContainsKey(key))
+                    return;
+                playerId = ++_nextClientId;
+                _playerToClient.Add(playerId, new ClientConnection { ChannelType = channelType, ClientId = clientId });
+                _clientToPlayer.Add(key, playerId);
             }
 
             Logger.LogInformation("Player Id has been assigned. Channel={Channel}, ChannelClientId={ChannelClientId}, PlayerId={PlayerId}", channelType, clientId, playerId);

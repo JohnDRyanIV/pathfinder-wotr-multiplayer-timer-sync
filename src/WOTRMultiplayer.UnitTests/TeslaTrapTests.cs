@@ -64,16 +64,16 @@ namespace WOTRMultiplayer.UnitTests
             var area = new EnvironmentalDelaySync(8, null, areaInstance: 17);
             var first = new object();
             var second = new object();
-            area.RegisterTeslaCast(first, "trap4", "bolt");
-            area.RegisterTeslaCast(first, "trap4", "bolt");
-            area.RegisterTeslaCast(new object(), "trap3", "bolt");
-            area.RegisterTeslaCast(second, "trap4", "bolt");
-            Assert.That(area.GetTeslaCast(second).Id, Does.EndWith(":trap4:bolt:2"));
-            Assert.That(area.GetTeslaCast(first).Id, Does.EndWith(":trap4:bolt:1"));
+            area.RegisterEnvironmentalCast(first, "trap4", "bolt");
+            area.RegisterEnvironmentalCast(first, "trap4", "bolt");
+            area.RegisterEnvironmentalCast(new object(), "trap3", "bolt");
+            area.RegisterEnvironmentalCast(second, "trap4", "bolt");
+            Assert.That(area.GetEnvironmentalCast(second).Id, Does.EndWith(":trap4:bolt:2"));
+            Assert.That(area.GetEnvironmentalCast(first).Id, Does.EndWith(":trap4:bolt:1"));
             var reload = new EnvironmentalDelaySync(8, null, areaInstance: 18);
-            Assert.That(reload.GetTeslaCast(first), Is.Null);
-            reload.RegisterTeslaCast(first, "trap4", "bolt");
-            Assert.That(reload.GetTeslaCast(first).Id, Is.Not.EqualTo(area.GetTeslaCast(first).Id));
+            Assert.That(reload.GetEnvironmentalCast(first), Is.Null);
+            reload.RegisterEnvironmentalCast(first, "trap4", "bolt");
+            Assert.That(reload.GetEnvironmentalCast(first).Id, Is.Not.EqualTo(area.GetEnvironmentalCast(first).Id));
         }
 
         [Test]
@@ -87,11 +87,11 @@ namespace WOTRMultiplayer.UnitTests
             {
                 var area = new EnvironmentalDelaySync(1982425872, null, areaInstance: 17);
                 var cast = NewCast();
-                area.RegisterTeslaCast(cast, "trap4", "bolt");
+                area.RegisterEnvironmentalCast(cast, "trap4", "bolt");
                 var actor = A.Fake<IMultiplayerActor>();
                 var actors = A.Fake<IMultiplayerActorAccessor>();
                 A.CallTo(() => actors.Current).Returns(actor);
-                A.CallTo(() => actor.GetTeslaCast(A<object>._)).ReturnsLazily((object key) => area.GetTeslaCast(key));
+                A.CallTo(() => actor.GetEnvironmentalCast(A<object>._)).ReturnsLazily((object key) => area.GetEnvironmentalCast(key));
                 A.CallTo(() => actor.GetSeededContext(SeedKind.All)).Returns(new SeededContext
                     { Id = $"CombatTurnSeed={turnSeed}", Lifetime = IdentifierLifetime.CombatTurn });
                 var rng = new DeterministicValueGenerator(A.Fake<ILogger<DeterministicValueGenerator>>(), null, new HashService());

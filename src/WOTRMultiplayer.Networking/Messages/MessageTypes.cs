@@ -300,7 +300,11 @@
             ClientDialogCueAnswerSelected,
             NotifyDialogCueAnswerSelectionDenied,
             NotifyDialogCueWitnessedByAll,
-            NotifyEnvironmentalDelayFinished
+            NotifyEnvironmentalDelayFinished,
+            NotifyTurnSpeedUp,
+            NotifyFullAttackDecision,
+            NotifyCombatExitRounds,
+            ClientCombatExitRoundsProcessed
         }
 
         public static class Mods

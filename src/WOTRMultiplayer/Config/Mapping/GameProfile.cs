@@ -418,6 +418,9 @@ namespace WOTRMultiplayer.Config.Mapping
                 Name = buff.NameForAcronym,
                 IsPermanent = buff.IsPermanent,
                 TimeLeft = buff.TimeLeft,
+                OverdueTicks = !buff.IsPermanent && buff.EndTime < buffBaseTime &&
+                    Environment.GetEnvironmentVariable("WOTR_EXPERIMENT_OVERDUE") == "1"
+                    ? (buffBaseTime - buff.EndTime).Ticks : null,
                 NextResourceSpendingTime = buff.NextResourceSpendingTime == TimeSpan.MaxValue ? TimeSpan.MaxValue : buff.NextResourceSpendingTime - buffBaseTime,
                 NextTickTime = buff.NextTickTime == TimeSpan.MaxValue ? TimeSpan.MaxValue : buff.NextTickTime - buffBaseTime,
                 CasterId = buff.Context?.MaybeCaster?.UniqueId,

@@ -12,6 +12,7 @@ using WOTRMultiplayer.Abstractions.GameInteraction;
 using WOTRMultiplayer.Abstractions.Random;
 using WOTRMultiplayer.Entities.Rolls;
 using WOTRMultiplayer.Extensions;
+using WOTRMultiplayer.Services.Random;
 
 namespace WOTRMultiplayer.Services
 {
@@ -213,8 +214,13 @@ namespace WOTRMultiplayer.Services
                 case RuleHealDamage:
                 case RuleDealDamage:
                     var targetEvent = (RulebookTargetEvent)rule;
-                    var isMeaningfulTargetEvent = IsControlledCharacterTargeted(targetEvent);
-                    return isMeaningfulTargetEvent;
+                    if (IsControlledCharacterTargeted(targetEvent)) return true;
+                    if (rule is RuleCalculateDamage damage && IsUnjoinedEntry(damage))
+                    {
+                        _logger.LogInformation("Zone activation before combat membership. Unit={Unit}", damage.Target.UniqueId);
+                        return true;
+                    }
+                    return false;
                 // this one is used to detect stealth units. It's always rolled on the host and sent to the client as separate info to prevent sync issues (similar to other perception/inspection checks)
                 case RuleCachedPerceptionCheck:
                     return false;
@@ -222,6 +228,10 @@ namespace WOTRMultiplayer.Services
                     return true;
             }
         }
+
+        internal static bool IsUnjoinedEntry(RuleCalculateDamage damage) =>
+            damage.ParentRule is RuleDealDamage { IsFake: false } && damage.Reason?.Rule == null &&
+            EffectRollScope.IsEntryDamage(damage.Initiator?.UniqueId, damage.Target?.UniqueId, damage.Reason?.Context);
 
         private bool IsControlledCharacterTargeted(RulebookTargetEvent rulebookTargetEvent)
         {
@@ -527,6 +537,12 @@ namespace WOTRMultiplayer.Services
                 return null;
             }
 
+            if (dealDamage is AbilityDamageRoll ability)
+            {
+                ability.SharedAction = HarmonyPatches.Rolls.SharedAreaDamage.Key(ruleCalculateDamage, diceFormula);
+                if (ability.SharedAction != null)
+                    _logger.LogInformation("Shared area roll. Action={Action}, FirstTarget={FirstTarget}", ability.SharedAction, ability.TargetId);
+            }
             var deterministicRoll = RollDice(dealDamage, diceFormula, dealDamage is AbilityDamageRoll ? ruleCalculateDamage.Reason?.Context : null);
             return deterministicRoll;
         }
@@ -549,7 +565,16 @@ namespace WOTRMultiplayer.Services
 
                 var actor = _multiplayerActorAccessor.Current;
                 var cast = context?.SourceAbilityContext;
-                var seededContext = (cast == null ? null : actor.GetTeslaCast(cast)) ?? actor.GetSeededContext();
+                var seededContext = (cast == null ? null : actor.GetEnvironmentalCast(cast)) ?? OpeningAreaEffect.Current;
+                if (seededContext == null && EffectRollScope.KeyFor(roll, context) is string effect)
+                {
+                    seededContext = new SeededContext
+                    {
+                        Id = $"{effect}_{actor.GetSeededContext(EffectRollScope.Seeds).Id}",
+                        Lifetime = IdentifierLifetime.Area
+                    };
+                }
+                seededContext ??= actor.GetSeededContext();
                 var identifier = $"{rollIdentifier}_{seededContext.Id}";
                 var random = _valueGenerator.GetRandom(seededContext.Lifetime, identifier);
                 var result = diceFormula.Roll(random);

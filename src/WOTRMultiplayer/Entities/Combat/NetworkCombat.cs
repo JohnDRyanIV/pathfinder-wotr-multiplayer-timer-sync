@@ -7,6 +7,16 @@ namespace WOTRMultiplayer.Entities.Combat
 {
     public class NetworkCombat
     {
+        internal HashSet<long> AttackPeers { get; } = [];
+
+        // Set on the game thread before teardown can race a network acknowledgment.
+        internal volatile bool ExitAnnounced;
+
+        internal bool PreparationAdmitted { get; set; }
+        internal System.Diagnostics.Stopwatch PreparationWait { get; set; }
+
+        internal MechanicalEvents Events { get; } = new();
+
         public int Seed { get; set; }
 
         public NetworkCombatStage Stage { get; set; }
@@ -15,13 +25,17 @@ namespace WOTRMultiplayer.Entities.Combat
 
         public NetworkCombatTurn Turn { get; set; }
 
-        public ConcurrentDictionary<string, HashSet<long>> PlayersNextTurnInitialization { get; set; } = new();
+        public ConcurrentDictionary<string, HashSet<long>> PlayersNextTurnInitialization { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
         public ConcurrentDictionary<string, HashSet<long>> PlayersNextTurnSynchronization { get; set; } = new();
 
         public ConcurrentDictionary<string, HashSet<long>> MidCombatUnitJoins { get; set; } = new();
 
         public HashSet<string> ConfirmedMidCombatUnits { get; set; } = [];
+
+        // Authorization lasts for the combat. Only the first confirmation needs
+        // a scheduled join at turn end. Later genuine joins still pass the prefix.
+        internal List<string> PendingMidCombatUnits { get; } = [];
 
         public ConcurrentDictionary<string, HashSet<string>> UntargetableUnits { get; set; } = [];
 

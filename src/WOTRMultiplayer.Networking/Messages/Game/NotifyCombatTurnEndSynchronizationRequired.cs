@@ -12,5 +12,7 @@ namespace WOTRMultiplayer.Networking.Messages.Game
         [ProtoMember(1)]
         [LogMe]
         public List<NetworkUnit> Units { get; set; } = [];
+        [ProtoMember(2)]
+        public string TurnStamp { get; set; }
     }
 }

@@ -1,7 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Reflection.Emit;
 using System.Threading;
 using HarmonyLib;
@@ -33,125 +32,59 @@ namespace WOTRMultiplayer.HarmonyPatches.Combat
         [HarmonyTranspiler]
         public static IEnumerable<CodeInstruction> UnitAttack_UpdateTarget_Transpiler(IEnumerable<CodeInstruction> instructions)
         {
-            var target = PatchesUtils.GetTranspilerTarget(MethodBase.GetCurrentMethod());
-            var replaceWith = AccessTools.Method(typeof(UnitCommandsPatches), nameof(UnitCommandsPatches.SelectNextTarget));
-            var lookFor = AccessTools.Method(typeof(UnitCommand), nameof(UnitCommand.CommandTargetUntargetable));
-            var matcher = new CodeMatcher(instructions);
-            var match = matcher.SearchForward(x => x.Calls(lookFor));
-            if (match.IsInvalid)
+            var code = instructions.ToList();
+            var sort = AccessTools.Method(typeof(List<UnitEntityData>), nameof(List<UnitEntityData>.Sort),
+                new[] { typeof(Comparison<UnitEntityData>) });
+            var matches = code.Where(i => i.Calls(sort)).ToList();
+            // 2.7.0x branches around the enemy scan immediately after the reach check.
+            var reach = AccessTools.Method(typeof(UnitAttack), nameof(UnitAttack.IsUnitInFiveFeetRange));
+            int scan = code.FindIndex(i => i.Calls(reach)) + 6;
+            if (matches.Count != 1 || scan < 6 || scan >= code.Count || code[scan].opcode != OpCodes.Brfalse ||
+                code[scan - 1].opcode != OpCodes.Ldloc_2 || code[scan - 2].opcode != OpCodes.Stloc_2 ||
+                code[scan - 3].opcode != OpCodes.Or || scan >= code.IndexOf(matches[0]))
             {
-                Main.GetLogger<UnitCommandsPatches>().LogError("Transpiler has not been applied. Target={Target}", target);
-                return instructions;
+                Main.GetLogger<UnitCommandsPatches>().LogError("Unknown UnitAttack.UpdateTarget scan layout");
+                return code;
             }
 
-            var newInstructions = new List<CodeInstruction>()
-            {
-                new(OpCodes.Ldarg_0),
-                new(OpCodes.Call, replaceWith),
-            };
-            match = match.Advance(-15).Insert(newInstructions);
-            Main.GetLogger<UnitCommandsPatches>().LogDebug("Transpiler has been applied. Target={Target}", target);
-            return matcher.Instructions();
+            // Keep the original comparison delegate and all native eligibility and reach checks.
+            code.InsertRange(scan, new[] { new CodeInstruction(OpCodes.Ldarg_0),
+                new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(UnitCommandsPatches), nameof(NeedsTargetScan))) });
+            code.Insert(code.IndexOf(matches[0]), new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(matches[0]));
+            matches[0].opcode = OpCodes.Call;
+            matches[0].operand = AccessTools.Method(typeof(UnitCommandsPatches), nameof(SortAttackTargets));
+            return code;
         }
 
-        /// <summary>
-        /// There is a need to get consistency in the next target selection in case of rider/mount units.
-        /// Multiattack (next attack after unit is dead) should hit the same target across every MP players, so the idea is to enforce rider/mount order position (rolled deterministically)
-        /// </summary>
-        /// <param name="nearbyUnits"></param>
-        /// <param name="command"></param>
-        /// <returns></returns>
-        private static List<UnitEntityData> SelectNextTarget(List<UnitEntityData> nearbyUnits, UnitAttack command)
+        private static bool NeedsTargetScan(bool native, UnitAttack attack) =>
+            native || (FullAttackPatches.Preferred(attack) is { } id && id != attack.Target?.UniqueId);
+
+        private static void SortAttackTargets(List<UnitEntityData> units, Comparison<UnitEntityData> distance, UnitAttack attack)
         {
-            if (!Main.Multiplayer.IsActive)
+            if (!Main.Multiplayer.IsActive || TacticalCombatHelper.IsActive || TurnControllerPatches.IsSimulation.Value)
             {
-                return nearbyUnits;
+                units.Sort(distance);
+                return;
             }
 
-            var count = nearbyUnits.Count;
-            var sortedUnits = new UnitEntityData[count];
-            var positionIsFilled = new bool[count];
-
-            var indexMap = new Dictionary<UnitEntityData, int>(count);
-            for (int i = 0; i < count; i++)
-            {
-                indexMap[nearbyUnits[i]] = i;
-            }
-
-            for (int i = 0; i < count; i++)
-            {
-                if (positionIsFilled[i])
-                {
-                    continue;
-                }
-
-                var unit = nearbyUnits[i];
-
-                // untargetable / unconscious
-                if (IsExcludedUnit(unit, command.Executor))
-                {
-                    sortedUnits[i] = unit;
-                    positionIsFilled[i] = true;
-                    continue;
-                }
-
-                UnitEntityData pairedUnit = null;
-
-                if (unit.RiderPart?.SaddledUnit != null && !IsExcludedUnit(unit.RiderPart.SaddledUnit, command.Executor))
-                {
-                    pairedUnit = unit.RiderPart.SaddledUnit;
-                }
-                else if (unit.SaddledPart?.Rider != null && !IsExcludedUnit(unit.SaddledPart.Rider, command.Executor))
-                {
-                    pairedUnit = unit.SaddledPart.Rider;
-                }
-
-                if (pairedUnit != null && indexMap.TryGetValue(pairedUnit, out var otherIndex))
-                {
-                    var first = Math.Min(i, otherIndex);
-                    var second = Math.Max(i, otherIndex);
-
-                    bool riderFirst = ShouldRiderBeFirst(command.Executor);
-
-                    sortedUnits[first] = riderFirst ? pairedUnit : unit;
-                    sortedUnits[second] = riderFirst ? unit : pairedUnit;
-
-                    positionIsFilled[first] = true;
-                    positionIsFilled[second] = true;
-                }
-                else
-                {
-                    sortedUnits[i] = unit;
-                    positionIsFilled[i] = true;
-                }
-            }
-
-            return [.. sortedUnits];
+            SortWithStableTies(units, distance, unit => unit.UniqueId, FullAttackPatches.Preferred(attack));
         }
 
-        private static bool IsExcludedUnit(UnitEntityData unitEntityData, UnitEntityData executor)
+        // Repeated scans must not consume RNG or depend on which member of a mounted pair came first.
+        internal static void SortWithStableTies<T>(List<T> units, Comparison<T> distance, Func<T, string> id, string preferred = null)
         {
-            return unitEntityData.Descriptor.State.IsConscious || UnitCommand.CommandTargetUntargetable(executor, unitEntityData, null);
-        }
-
-        private static bool ShouldRiderBeFirst(UnitEntityData executor)
-        {
-            try
+            units.Sort((left, right) =>
             {
-                var context = Main.Multiplayer.GetSeededContext();
-                var identifier = $"{nameof(UnitAttack)}:{nameof(SelectNextTarget)}:{executor.UniqueId}_{context.Id}";
-                var random = Main.Multiplayer.ValueGenerator.GetRandom(context.Lifetime, identifier);
-                var riderShouldBeFirst = random.Next(0, 2) == 1;
-                Main.GetLogger<UnitCommandsPatches>().LogInformation("Rider/Mount order has been rolled. Executor={Executor}, Result={Result}, Identifier={Identifier}", executor.UniqueId, riderShouldBeFirst, identifier);
-                return riderShouldBeFirst;
-            }
-            catch (Exception ex)
-            {
-                Main.GetLogger<UnitCommandsPatches>().LogError(ex, "Unable to roll rider/mount order. Executor={Executor}", executor.UniqueId);
-                throw;
-            }
+                if (preferred != null)
+                {
+                    bool a = id(left) == preferred, b = id(right) == preferred;
+                    if (a != b)
+                        return a ? -1 : 1;
+                }
+                var order = distance(left, right);
+                return order != 0 ? order : string.CompareOrdinal(id(left), id(right));
+            });
         }
-
 
         [HarmonyPatch(typeof(UnitCommand), nameof(UnitCommand.OnRun))]
         [HarmonyPrefix]

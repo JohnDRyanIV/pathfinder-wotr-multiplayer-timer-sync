@@ -32,4 +32,8 @@
 		</Reference>
 	</ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="../../tools/regression/MechanicalWindow.cs" Link="Experimental/MechanicalWindow.cs" />
+    <Compile Include="../../tools/regression/CommandFence.cs" Link="Experimental/CommandFence.cs" />
+  </ItemGroup>
 </Project>

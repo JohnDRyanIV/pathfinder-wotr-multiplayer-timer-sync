@@ -6,6 +6,7 @@ using HarmonyLib;
 using Kingmaker.Designers.EventConditionActionSystem.Actions;
 using Kingmaker.ElementsSystem;
 using Microsoft.Extensions.Logging;
+using WOTRMultiplayer.HarmonyPatches.GameInstance;
 
 namespace WOTRMultiplayer.HarmonyPatches.ContextActions.EventConditionActions
 {
@@ -76,6 +77,20 @@ namespace WOTRMultiplayer.HarmonyPatches.ContextActions.EventConditionActions
 
             try
             {
+                // Sithhud rain uses weighted actions inside parallel delayed commands.
+                var trapId = CutscenePatches.TrapActionId(randomAction);
+                if (trapId != null && maxExclusive > minInclusive)
+                {
+                    var draw = Main.Multiplayer.SelectEnvironmentalTrack("Weight:" + trapId, maxExclusive - minInclusive);
+                    if (draw.HasValue)
+                    {
+                        var result = minInclusive + draw.Value.Index;
+                        Main.GetLogger<RandomActionPatches>().LogInformation(
+                            "Trap action {Id} activation {Sequence} weight {Weight}", trapId, draw.Value.Sequence, result);
+                        return result;
+                    }
+                }
+
                 var seededContext = Main.Multiplayer.GetSeededContext();
                 var identifier = $"{nameof(RandomAction)}:{nameof(GetRandomActionWeight)}:{randomAction.Owner?.name}:{minInclusive}:{maxExclusive}_{seededContext.Id}";
                 var weight = Main.Multiplayer.ValueGenerator.Range(seededContext.Lifetime, identifier, minInclusive, maxExclusive);

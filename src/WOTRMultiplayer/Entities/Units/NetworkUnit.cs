@@ -22,6 +22,12 @@ namespace WOTRMultiplayer.Entities.Units
 
         public NetworkUnitPartTacticalCombat UnitPartTacticalCombat { get; set; }
 
+        public string PitFloorId { get; set; }
+
+        public int PitFloorTicks { get; set; }
+
+        public float PitFloorSeconds { get; set; }
+
         public override bool Equals(object obj)
         {
             return obj is NetworkUnit other && string.Equals(this.Id, other.Id, System.StringComparison.OrdinalIgnoreCase);

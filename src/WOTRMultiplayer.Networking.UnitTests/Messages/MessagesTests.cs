@@ -153,7 +153,8 @@ namespace WOTRMultiplayer.Networking.UnitTests.Messages
             {
                Create(Path.Combine(rootLocation, "MultiplayerClient.cs")),
                Create(Path.Combine(rootLocation, "MultiplayerHost.cs")),
-               Create(Path.Combine(rootLocation, "MultiplayerActorBase.cs"))
+               Create(Path.Combine(rootLocation, "MultiplayerActorBase.cs")),
+               Create(Path.Combine(rootLocation, "..", "Entities", "Combat", "FullAttackSync.cs"))
             };
 
             var allMessages = Assembly

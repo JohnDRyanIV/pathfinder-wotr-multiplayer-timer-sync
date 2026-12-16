@@ -1,6 +1,6 @@
 # Environmental delay synchronization
 
-All peers need the same build. The host decides when selected environmental delays finish. The allowlist in `CutscenePatches` still limits this to selected Blackwater, Enigma and Drezen tracks. Target selection, hits, summons and damage require separate verification.
+All peers need the same build. The host decides when selected environmental delays finish. The allowlist in `CutscenePatches` still limits this to selected tracks in the base campaign and DLC. Target selection, hits, summons and damage require separate verification.
 
 ## Area loading
 
@@ -73,7 +73,7 @@ Before the targeting change, both test peers processed four Lightning Bolt casts
 
 TeslaTrapPatches replaces the final party draw in RandomPartyUnit.GetValueInternal only for the four serialized Tesla TargetPoint.Unit evaluator names during multiplayer play. The game still filters candidates. Each trap uses an independent area stream keyed by its evaluator name and selects from candidates sorted by ordinal unit ID. This requires matching eligible IDs and evaluation counts. Empty lists follow the original fallback.
 
-With WOTR_TRACE_DELAYS=1 compare Tesla aim records by evaluator and activation within each area instance. Check candidate IDs, chosen unit and position before comparing the nearest Lightning Bolt resistance checks, saves and damage for that trap actor. The spell travels along a line, so even matching aim units can produce different hits if positions differ. Verify live after a fresh area load.
+With WOTR_TRACE_DELAYS=1 compare Trap aim records by evaluator and activation within each area instance. Check candidate IDs, chosen unit and position before comparing the nearest Lightning Bolt resistance checks, saves and damage for that trap actor. The spell travels along a line, so even matching aim units can produce different hits if positions differ. Verify live after a fresh area load.
 
 ## Blackwater Tesla rolls across turn changes
 
@@ -81,10 +81,24 @@ The first targeting test matched the aim coordinates for six casts and all 23 re
 
 For the four Tesla evaluators, capture RuleCastSpell.Context before the game triggers the rule. Each area holds a weak lookup from the local execution context to an area-lifetime identifier built from the area instance, area seed, evaluator, spell and cast count for that evaluator. Roll identifiers still include the affected unit and roll type. The local object reference never contributes to the seed. Other casts use the existing seed selection.
 
-With WOTR_TRACE_DELAYS=1, compare Tesla cast registered entries by evaluator and sequence. For each bolt check that its resistance, save and ability damage identifiers contain the same TeslaCast suffix and use Area lifetime, including when the next turn begins mid-flight. Compare results per unit. A CombatTurn roll from the Tesla actor indicates a missing association. Confirm ordinary combat rolls still use the turn seed. Matching rolls alone do not prove matching final HP.
+With WOTR_TRACE_DELAYS=1, compare Environmental cast registered entries by evaluator and sequence. For each bolt check that its resistance, save and ability damage identifiers contain the same EnvironmentalCast suffix and use Area lifetime, including when the next turn begins mid-flight. Compare results per unit. A CombatTurn roll from the Tesla actor indicates a missing association. Confirm ordinary combat rolls still use the turn seed. Matching rolls alone do not prove matching final HP.
 
 ### Local Blackwater regression results
 
 Two instances on one PC agreed on all 25 observed turn starts, all 19 timer completions and the order and IDs of four reinforcements. No timer timed out. Both peers logged the same candidates, aims and positions for four casts by traps 3 and 4. All 13 resistance checks, 13 saves and four damage rolls matched by full identifier and value when compared without regard to within-cast order. All used the cast-specific area context.
 
 For the first shot from trap 4, the host rolled 40 for damage 16 ms before sending the next turn start. The client received that turn start and rolled 40 for the same character 23 ms later. This exercises the previously failing turn boundary. Final HP, traps 1 and 2 with this build, replacement waves and separate PCs still need live checks.
+
+## Additional environmental scenes under test
+
+These ten scenes add 65 delay commands and two RandomTrack gates. The game supplies CommandAction.PlayerData while executing the actions. Combine the scene, play action, owning command and element name to keep copied elements on parallel tracks separate. Cast registration uses the same per-area lookup as Blackwater. This branch logs Trap aim, Environmental cast registered and EnvironmentalCast for the generalized paths. Both players need the same build.
+
+| Encounter | Live comparison still needed |
+| --- | --- |
+| Citadel Drezen | Take the false banner without disabling the rune plates. Compare both Waves of Exhaustion sequences. Check MinotaurAltarTrap healing separately. |
+| Seelah's wedding | Compare each of the six repeating Color Spray tracks over several cycles, including a reload. |
+| Gray Garrison | Check the three Fireball actions in SuperTrapActivated. The game still supplies the triggering unit. |
+| DLC1 Storyteller's Tower | Trigger the magic scroll via Chaleb. Compare the chosen track, party target and spell. Two tracks share a spell. |
+| DLC5 Sithhud | Compare the three freezing rain sequences, including Trap action weights, bomb locations, and the sword warning and damage tracks. Some sword branches have no commands. |
+
+The two weighted rain controllers use independent area streams for their RandomAction draws. Other RandomAction callers keep the existing code path. No effect is synchronized if one peer never starts the corresponding scene. Verify target lists and HP separately.
